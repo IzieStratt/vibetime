@@ -19,6 +19,7 @@ import (
 	"github.com/IzieStratt/vibetime/internal/control"
 	"github.com/IzieStratt/vibetime/internal/driver"
 	"github.com/IzieStratt/vibetime/internal/event"
+	"github.com/IzieStratt/vibetime/internal/fakeinput"
 	"github.com/IzieStratt/vibetime/internal/hooks"
 	"github.com/IzieStratt/vibetime/internal/presence"
 	"github.com/IzieStratt/vibetime/internal/report"
@@ -162,9 +163,23 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 				s.Append(e)
 			}
 		}}
+	// Jigglers and mouse-moving scripts reset the idle counter too. While one is seen, attend
+	// ignores presence. Presence samples every 3s so a beat as short as 5s can be found.
+	sources, err := fakeinput.LoadSources(dataDir())
+	if err != nil {
+		fmt.Fprintln(stderr, "fake-input.json:", err)
+	}
+	fw := &fakeinput.Watcher{Snapshot: fakeinput.System, Sources: sources, Interval: 15 * time.Second, Now: time.Now,
+		Processes: func() ([]string, error) { s, err := driver.System(); return s.Processes, err },
+		Excuse:    dw.Driving,
+		Emit: func(e event.Event) {
+			if presenceAllowed(ctl, time.Now()) {
+				s.Append(e)
+			}
+		}}
 	// Presence carries no project, so it is gated (see presenceAllowed) before it is stored.
-	w := &presence.Watcher{Idle: presence.System, Threshold: 2 * time.Minute, Interval: 15 * time.Second, Now: time.Now,
-		Suppress: dw.Driving,
+	w := &presence.Watcher{Idle: presence.System, Threshold: 2 * time.Minute, Interval: 3 * time.Second, Now: time.Now,
+		Suppress: dw.Driving, OnSample: fw.Observe,
 		Emit: func(e event.Event) {
 			if presenceAllowed(ctl, time.Now()) {
 				s.Append(e)
@@ -173,6 +188,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go dw.Run(ctx)
+	go fw.Run(ctx)
 	go w.Run(ctx)
 	go scrubLoop(ctx, s, ctl, stderr)
 	if cfg, err := syncer.LoadConfig(dataDir()); err == nil && cfg.Server != "" {

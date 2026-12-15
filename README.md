@@ -124,6 +124,23 @@ vibetime spots a session from the process list and the system's power assertions
 
 Use `processes` only for a process that exists just while the agent drives, not an app that stays open.
 
+## Mouse jigglers and mouse-moving scripts
+
+A jiggler (an app, a script, or a gadget plugged into a USB port) keeps the idle counter from ever reaching idle. vibetime looks for one in four ways:
+
+- **Apps:** a running program whose name says it jiggles or moves the mouse (Jiggler, Mouse Jiggle, Move Mouse, and Caffeine on Windows, which presses a key every minute).
+- **Gadgets:** a connected pointing device whose name says it is a jiggler. Hobby boards that can be programmed as a mouse (Arduino, Raspberry Pi Pico, Teensy, Adafruit, Espressif, SparkFun) and pointing devices made by software (Linux uinput, macOS virtual HID) are reported too, but don't change your time, since they have everyday uses.
+- **A fixed beat:** input that lands on the same beat, to within a second, at least six times in a row with nothing in between. A person's input is never that even, and it catches scripts and gadgets no list knows. Presence samples the idle counter every 3 seconds for this, so beats down to about 5 seconds are found.
+- **Software-only moves (Windows):** the mouse moved and Windows marked every move as injected by software, with none from a real device. vibetime counts the two kinds of move; it never records where the pointer went.
+
+While one of these is seen, the agent records a `fake_input` event each minute, naming the source (a fixed beat is dated back to where it started). Presence during those minutes proves nothing, so watching and composing credit that relies on it is dropped, and the server won't let presence back heartbeats then. Typing, edits and prompts still count on their own, so you lose nothing by working with a jiggler plugged in, but it no longer stretches your time. `vibetime status` shows these minutes as `Fake input seen (presence not counted)`. Input while a computer-use agent drives is the agent's, not fake.
+
+Add your own sources in `fake-input.json` next to your config, for example:
+
+```json
+[{"id": "office-gadget", "name": "Office jiggler", "products": ["acme mover"], "processes": ["acme-jiggle"]}]
+```
+
 ## Server
 
 **Hack Club login:** turn on developer mode in your Hack Club Auth account, then create an app at <https://auth.hackclub.com/developer/apps>:

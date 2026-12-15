@@ -371,3 +371,35 @@ func TestAgentDriving(t *testing.T) {
 		t.Fatal("double counted")
 	}
 }
+
+func TestFakeInputVoidsPresence(t *testing.T) {
+	// A prompt, then nothing but OS input for 5 minutes: watching credit rests on presence.
+	base := append([]event.Event{at(0, event.Prompt, "p")}, every(0.5, 5, 1, event.Active, "")...)
+	if got := Total(Compute(base, Default)); got != 5*time.Minute {
+		t.Fatal("baseline", got)
+	}
+	fake := func(id string) []event.Event {
+		ev := append([]event.Event(nil), base...)
+		for m := 0.0; m <= 5; m++ {
+			f := at(m+0.2, event.FakeInput, "")
+			f.Harness = id
+			ev = append(ev, f)
+		}
+		return ev
+	}
+	if got := Total(Compute(fake("jiggler-device"), Default)); got != 0 {
+		t.Fatal("a jiggler's input kept watching credit:", got)
+	}
+	// Weak sources are only reported.
+	if got := Total(Compute(fake("virtual-pointer"), Default)); got != 5*time.Minute {
+		t.Fatal("a weak source voided presence:", got)
+	}
+	// Typing still counts with a jiggler plugged in.
+	typing := append(fake("jiggler-app"), every(0, 5, 0.5, event.Heartbeat, "p")...)
+	if got := Total(Compute(typing, Default)); got != 5*time.Minute {
+		t.Fatal("editor activity lost to a jiggler:", got)
+	}
+	if ft := FakeTime(fake("jiggler-app")); ft["jiggler-app"] != 6*time.Minute {
+		t.Fatal(ft)
+	}
+}
