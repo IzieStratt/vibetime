@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/IzieStratt/vibetime/internal/attend"
+	"github.com/IzieStratt/vibetime/internal/driver"
 	"github.com/IzieStratt/vibetime/internal/event"
 )
 
@@ -122,6 +123,26 @@ func Render(events []event.Event, now time.Time, days int, loc *time.Location) s
 	}
 	if u := attend.Total(attend.Unverified(recent, attend.Default)); u >= time.Minute {
 		fmt.Fprintf(&b, "  Unverified (over the caps, not counted): %s\n\n", dur(u))
+	}
+	// Time a computer-use agent drove the computer (Skydive and the like). Its typing and
+	// clicking are excluded from attended time above; this shows where that time went.
+	var window []event.Event
+	for _, e := range events {
+		if !e.Time.Before(start) {
+			window = append(window, e)
+		}
+	}
+	if at := attend.AgentTime(window); attend.Total(at) >= time.Minute {
+		ids := make([]string, 0, len(at))
+		for id := range at {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		parts := make([]string, 0, len(ids))
+		for _, id := range ids {
+			parts = append(parts, fmt.Sprintf("%s %s", driver.DisplayName(id), dur(at[id])))
+		}
+		fmt.Fprintf(&b, "  Agent driving your computer (not counted): %s\n\n", strings.Join(parts, " · "))
 	}
 	if len(list) == 0 {
 		b.WriteString("  No tracked time yet. Start your AI tool with a vibetime plugin installed.\n")

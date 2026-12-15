@@ -342,3 +342,32 @@ func TestUnverifiedCapturesCappedExcess(t *testing.T) {
 		t.Errorf("unattended excess must not be reported, got %v", got)
 	}
 }
+
+// A computer-use agent typing in the editor sends heartbeats like a person would. Those
+// minutes are the agent's: they earn nothing and are reported by AgentTime instead.
+func TestAgentDriving(t *testing.T) {
+	hb := every(0, 40, 0.5, event.Heartbeat, "p") // 40 minutes of editor heartbeats
+	if got := Total(Compute(hb, Default)); got != 40*time.Minute {
+		t.Fatal("baseline", got)
+	}
+	var ev []event.Event
+	ev = append(ev, hb...)
+	for m := 10.0; m < 30; m++ { // Skydive drives from minute 10 to 30
+		d := at(m+0.1, event.AgentDriving, "")
+		d.Harness = "skydive"
+		ev = append(ev, d)
+	}
+	got := Total(Compute(ev, Default))
+	// Human until ~8.6 (90 s before the first sighting), agent until ~30.6, human after that.
+	if got < 17*time.Minute || got > 19*time.Minute {
+		t.Fatal("agent minutes counted as attended:", got)
+	}
+	at := AgentTime(ev)
+	if at["skydive"] != 20*time.Minute || len(at) != 1 {
+		t.Fatal(at)
+	}
+	// The same minute seen twice counts once.
+	if AgentTime(append(ev, ev[len(ev)-1]))["skydive"] != 20*time.Minute {
+		t.Fatal("double counted")
+	}
+}

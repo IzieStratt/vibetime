@@ -107,6 +107,23 @@ Borrowed from [Tally](https://github.com/sectersion/tally), whose "count decisio
 
 Relevance is computed locally at hook time and only the number is recorded (`relevance_pm` on the prompt event), never the text. Because it is self-reported, the server treats it as a hint, not proof.
 
+## Computer-use agents
+
+Agents that drive your computer, like OpenAI's Skydive and Codex Computer Use, move the mouse and type with synthetic input. The OS idle counter can't tell that apart from you, and an agent typing in your editor makes its plugin send heartbeats. So while one of these agents is driving, vibetime counts that time as the agent's:
+
+- The agent records an `agent_driving` event each minute it sees one driving, naming which agent. Like presence, plugins can't post it.
+- Presence records no keyboard activity during that time (and for a minute after).
+- Heartbeats, edits and prompts within 90 seconds of an `agent_driving` event earn no attended time.
+- `vibetime status` shows the time as `Agent driving your computer (not counted)`, per agent.
+
+vibetime spots a session from the process list and the system's power assertions (`pmset -g assertions` on macOS, `systemd-inhibit --list` on Linux). Windows has no such list without admin rights, so there it goes by process name only. It never reads your input or screen. Built in: Codex Computer Use, Skydive, and any agent whose power assertion names "computer use". Add others in `agents.json` next to your config, for example:
+
+```json
+[{"id": "my-agent", "name": "My agent", "processes": ["my-agent-runner"], "assertion_owners": ["MyAgentHelper"], "assertion_names": ["my agent session"]}]
+```
+
+Use `processes` only for a process that exists just while the agent drives, not an app that stays open.
+
 ## Server
 
 **Hack Club login:** turn on developer mode in your Hack Club Auth account, then create an app at <https://auth.hackclub.com/developer/apps>:

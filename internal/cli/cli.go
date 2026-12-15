@@ -17,6 +17,7 @@ import (
 	"github.com/IzieStratt/vibetime/internal/api"
 	"github.com/IzieStratt/vibetime/internal/client"
 	"github.com/IzieStratt/vibetime/internal/control"
+	"github.com/IzieStratt/vibetime/internal/driver"
 	"github.com/IzieStratt/vibetime/internal/event"
 	"github.com/IzieStratt/vibetime/internal/hooks"
 	"github.com/IzieStratt/vibetime/internal/presence"
@@ -149,8 +150,21 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	defer s.Close()
 	ctl := &control.Store{Dir: dataDir()}
+	// Computer-use agents (Skydive and the like) drive the computer with synthetic input, which
+	// presence can't tell from a person. While one drives, presence records no Active events.
+	agents, err := driver.LoadAgents(dataDir())
+	if err != nil {
+		fmt.Fprintln(stderr, "agents.json:", err)
+	}
+	dw := &driver.Watcher{Snapshot: driver.System, Agents: agents, Interval: 15 * time.Second, Now: time.Now,
+		Emit: func(e event.Event) {
+			if presenceAllowed(ctl, time.Now()) {
+				s.Append(e)
+			}
+		}}
 	// Presence carries no project, so it is gated (see presenceAllowed) before it is stored.
 	w := &presence.Watcher{Idle: presence.System, Threshold: 2 * time.Minute, Interval: 15 * time.Second, Now: time.Now,
+		Suppress: dw.Driving,
 		Emit: func(e event.Event) {
 			if presenceAllowed(ctl, time.Now()) {
 				s.Append(e)
@@ -158,6 +172,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		}}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	go dw.Run(ctx)
 	go w.Run(ctx)
 	go scrubLoop(ctx, s, ctl, stderr)
 	if cfg, err := syncer.LoadConfig(dataDir()); err == nil && cfg.Server != "" {
