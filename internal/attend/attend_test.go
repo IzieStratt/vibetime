@@ -342,3 +342,64 @@ func TestUnverifiedCapturesCappedExcess(t *testing.T) {
 		t.Errorf("unattended excess must not be reported, got %v", got)
 	}
 }
+
+// A computer-use agent typing in the editor sends heartbeats like a person would. Those
+// minutes are the agent's: they earn nothing and are reported by AgentTime instead.
+func TestAgentDriving(t *testing.T) {
+	hb := every(0, 40, 0.5, event.Heartbeat, "p") // 40 minutes of editor heartbeats
+	if got := Total(Compute(hb, Default)); got != 40*time.Minute {
+		t.Fatal("baseline", got)
+	}
+	var ev []event.Event
+	ev = append(ev, hb...)
+	for m := 10.0; m < 30; m++ { // Skydive drives from minute 10 to 30
+		d := at(m+0.1, event.AgentDriving, "")
+		d.Harness = "skydive"
+		ev = append(ev, d)
+	}
+	got := Total(Compute(ev, Default))
+	// Human until ~8.6 (90 s before the first sighting), agent until ~30.6, human after that.
+	if got < 17*time.Minute || got > 19*time.Minute {
+		t.Fatal("agent minutes counted as attended:", got)
+	}
+	at := AgentTime(ev)
+	if at["skydive"] != 20*time.Minute || len(at) != 1 {
+		t.Fatal(at)
+	}
+	// The same minute seen twice counts once.
+	if AgentTime(append(ev, ev[len(ev)-1]))["skydive"] != 20*time.Minute {
+		t.Fatal("double counted")
+	}
+}
+
+func TestFakeInputVoidsPresence(t *testing.T) {
+	// A prompt, then nothing but OS input for 5 minutes: watching credit rests on presence.
+	base := append([]event.Event{at(0, event.Prompt, "p")}, every(0.5, 5, 1, event.Active, "")...)
+	if got := Total(Compute(base, Default)); got != 5*time.Minute {
+		t.Fatal("baseline", got)
+	}
+	fake := func(id string) []event.Event {
+		ev := append([]event.Event(nil), base...)
+		for m := 0.0; m <= 5; m++ {
+			f := at(m+0.2, event.FakeInput, "")
+			f.Harness = id
+			ev = append(ev, f)
+		}
+		return ev
+	}
+	if got := Total(Compute(fake("jiggler-device"), Default)); got != 0 {
+		t.Fatal("a jiggler's input kept watching credit:", got)
+	}
+	// Weak sources are only reported.
+	if got := Total(Compute(fake("virtual-pointer"), Default)); got != 5*time.Minute {
+		t.Fatal("a weak source voided presence:", got)
+	}
+	// Typing still counts with a jiggler plugged in.
+	typing := append(fake("jiggler-app"), every(0, 5, 0.5, event.Heartbeat, "p")...)
+	if got := Total(Compute(typing, Default)); got != 5*time.Minute {
+		t.Fatal("editor activity lost to a jiggler:", got)
+	}
+	if ft := FakeTime(fake("jiggler-app")); ft["jiggler-app"] != 6*time.Minute {
+		t.Fatal(ft)
+	}
+}

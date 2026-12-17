@@ -23,9 +23,16 @@ const (
 	Active       Kind = "active"    // presence watcher: OS saw real input this minute (internal only)
 	Stop         Kind = "stop"      // agent finished its turn
 	TestRun      Kind = "test_run"  // a test command ran (agent-initiated unless Human); Pass says how it ended
+	// AgentDriving: a computer-use agent (Harness names it, e.g. "skydive") was driving the
+	// computer with synthetic input this minute (internal only).
+	AgentDriving Kind = "agent_driving"
+	// FakeInput: input that keeps the computer looking used came from a jiggler app or gadget,
+	// software alone, or a fixed beat (Harness names the source, e.g. "jiggler-app") this minute
+	// (internal only).
+	FakeInput Kind = "fake_input"
 )
 
-var validKinds = map[Kind]bool{SessionStart: true, Prompt: true, ToolCall: true, Edit: true, Heartbeat: true, Idle: true, Active: true, Stop: true, TestRun: true}
+var validKinds = map[Kind]bool{SessionStart: true, Prompt: true, ToolCall: true, Edit: true, Heartbeat: true, Idle: true, Active: true, Stop: true, TestRun: true, AgentDriving: true, FakeInput: true}
 
 // Event is one locally recorded signal. Content fields (PromptText) never leave the machine
 // except inside an explicit submission bundle.
@@ -74,7 +81,7 @@ func (e Event) Validate() error {
 	if !validKinds[e.Kind] {
 		return fmt.Errorf("unknown kind %q", e.Kind)
 	}
-	if e.Kind != Idle && e.Kind != Active && e.Project == "" {
+	if !e.Kind.Internal() && e.Project == "" {
 		return errors.New("project is required")
 	}
 	if e.LinesAdded < 0 || e.LinesRemoved < 0 {
@@ -164,4 +171,7 @@ func (e Event) Substantive() bool {
 
 // Internal reports whether only the agent itself may record this kind. Plugins and other
 // local processes cannot post presence: otherwise a script could fake being at the keyboard.
-func (k Kind) Internal() bool { return k == Idle || k == Active }
+// AgentDriving and FakeInput are internal too, so a plugin can't mark or hide them.
+func (k Kind) Internal() bool {
+	return k == Idle || k == Active || k == AgentDriving || k == FakeInput
+}

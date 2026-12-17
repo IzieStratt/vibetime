@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/IzieStratt/vibetime/internal/attend"
+	"github.com/IzieStratt/vibetime/internal/driver"
 	"github.com/IzieStratt/vibetime/internal/event"
+	"github.com/IzieStratt/vibetime/internal/fakeinput"
 )
 
 // spark renders one day's seconds as a block glyph relative to max.
@@ -123,6 +125,32 @@ func Render(events []event.Event, now time.Time, days int, loc *time.Location) s
 	if u := attend.Total(attend.Unverified(recent, attend.Default)); u >= time.Minute {
 		fmt.Fprintf(&b, "  Unverified (over the caps, not counted): %s\n\n", dur(u))
 	}
+	// Time a computer-use agent drove the computer (Skydive and the like). Its typing and
+	// clicking are excluded from attended time above; this shows where that time went.
+	var window []event.Event
+	for _, e := range events {
+		if !e.Time.Before(start) {
+			window = append(window, e)
+		}
+	}
+	line := func(label string, at map[string]time.Duration, name func(string) string) {
+		if attend.Total(at) < time.Minute {
+			return
+		}
+		ids := make([]string, 0, len(at))
+		for id := range at {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		parts := make([]string, 0, len(ids))
+		for _, id := range ids {
+			parts = append(parts, fmt.Sprintf("%s %s", name(id), dur(at[id])))
+		}
+		fmt.Fprintf(&b, "  %s: %s\n\n", label, strings.Join(parts, " · "))
+	}
+	line("Agent driving your computer (not counted)", attend.AgentTime(window), driver.DisplayName)
+	// Jigglers and mouse-moving scripts: presence during these minutes proved nothing.
+	line("Fake input seen (presence not counted)", attend.FakeTime(window), fakeinput.DisplayName)
 	if len(list) == 0 {
 		b.WriteString("  No tracked time yet. Start your AI tool with a vibetime plugin installed.\n")
 		return b.String()

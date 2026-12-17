@@ -138,3 +138,21 @@ func TestWatcherEmitsActiveOncePerMinute(t *testing.T) {
 		t.Fatalf("active without recent input: %v", got)
 	}
 }
+
+func TestWatcherSuppress(t *testing.T) {
+	now := time.Unix(20_000, 0)
+	agent := true
+	var got []event.Event
+	w := &Watcher{Idle: func() (time.Duration, error) { return time.Second, nil }, Threshold: 2 * time.Minute,
+		Now: func() time.Time { return now }, Emit: func(e event.Event) { got = append(got, e) },
+		Suppress: func() bool { return agent }}
+	w.Tick()
+	if len(got) != 0 {
+		t.Fatal("Active recorded while an agent was driving")
+	}
+	agent = false
+	w.Tick()
+	if len(got) != 1 || got[0].Kind != event.Active {
+		t.Fatalf("%+v", got)
+	}
+}
