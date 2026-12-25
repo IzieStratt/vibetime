@@ -4,7 +4,7 @@ builds:
     main: ./cmd/vibetime
     env: [CGO_ENABLED=0]
     flags: [-trimpath]
-    ldflags: ["-s -w"]
+    ldflags: ["-s -w -X main.version={{.Version}}"]
     goos: [windows, darwin, linux]
     goarch: [amd64, arm64, "386"]
     ignore:
@@ -13,6 +13,8 @@ builds:
     main: ./cmd/vibetime-server
     binary: vibetime-server
     env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w"]
     goos: [linux]
     goarch: [amd64, arm64]
 archives:
