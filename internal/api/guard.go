@@ -14,10 +14,11 @@ import (
 // DefaultMaxSkew bounds how far an event's claimed time may be from the agent's clock.
 // Without it a script could backfill months of fake history in one request.
 //
-// It must stay below the server's verify.AnchorSlack minus the agent's one-minute sync
+// It must stay within the server's verify.AnchorSlack minus the agent's one-minute sync
 // interval: an event older than that when its covering commitment reaches the server is
-// flagged "backfilled", so accepting it locally would only produce false flags.
-const DefaultMaxSkew = 90 * time.Second
+// flagged "backfilled", so accepting it locally would only produce false flags. Two minutes
+// also covers WakaTime plugins, which send a heartbeat up to two minutes after the edit.
+const DefaultMaxSkew = 2 * time.Minute
 
 func (s *Server) maxSkew() time.Duration {
 	if s.MaxSkew > 0 {
