@@ -3,6 +3,7 @@
 package gitev
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +19,22 @@ type GitHub struct {
 	BaseURL string // default https://api.github.com
 	Token   string // optional, raises rate limits
 	HTTP    *http.Client
+	// Deadline bounds the whole fetch for one submission (default DefaultDeadline).
+	Deadline time.Duration
+	// MaxCompares bounds the per-push compare calls (default DefaultMaxCompares).
+	MaxCompares int
 }
+
+// DefaultDeadline and DefaultMaxCompares bound the GitHub work done inside one request.
+const (
+	DefaultDeadline    = 20 * time.Second
+	DefaultMaxCompares = 50
+)
+
+// ErrTruncated is returned (wrapped) with partial results when the deadline or the compare
+// cap cut the fetch short: the commits returned are real, but some may be missing or carry no
+// line counts.
+var ErrTruncated = errors.New("github evidence truncated")
 
 var (
 	ErrUnsupported = errors.New("only github.com repositories are supported")
@@ -29,12 +45,15 @@ var (
 // MaxPages bounds how many 100-item activity pages are read per submission.
 const MaxPages = 10
 
-func (g *GitHub) get(path string, v any) error {
+func (g *GitHub) get(ctx context.Context, path string, v any) error {
 	base := g.BaseURL
 	if base == "" {
 		base = "https://api.github.com"
 	}
-	req, _ := http.NewRequest("GET", base+path, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", base+path, nil)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	if g.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+g.Token)
@@ -56,6 +75,12 @@ func (g *GitHub) get(path string, v any) error {
 
 // Commits returns pushes to repo ("github.com/owner/name") between from and to.
 func (g *GitHub) Commits(repo string, from, to time.Time) ([]verify.Commit, error) {
+	return g.CommitsContext(context.Background(), repo, from, to)
+}
+
+// CommitsContext is Commits bounded by ctx and by g.Deadline overall. When the deadline or
+// the compare cap cuts it short it returns what it has with an error wrapping ErrTruncated.
+func (g *GitHub) CommitsContext(ctx context.Context, repo string, from, to time.Time) ([]verify.Commit, error) {
 	parts := strings.Split(repo, "/")
 	if len(parts) != 3 || parts[0] != "github.com" {
 		return nil, ErrUnsupported
@@ -64,12 +89,27 @@ func (g *GitHub) Commits(repo string, from, to time.Time) ([]verify.Commit, erro
 	if !nameRe.MatchString(parts[1]) || !nameRe.MatchString(parts[2]) || parts[1] == ".." || parts[2] == ".." {
 		return nil, ErrBadRepo
 	}
+	d := g.Deadline
+	if d <= 0 {
+		d = DefaultDeadline
+	}
+	ctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	maxCmp := g.MaxCompares
+	if maxCmp <= 0 {
+		maxCmp = DefaultMaxCompares
+	}
+	var truncated []string
 	var acts []activity
 	// Activity is newest first: page until we pass the start of the window.
 	for page := 1; page <= MaxPages; page++ {
 		var batch []activity
-		if err := g.get(fmt.Sprintf("/repos/%s/%s/activity?per_page=100&page=%d", parts[1], parts[2], page), &batch); err != nil {
-			return nil, err
+		if err := g.get(ctx, fmt.Sprintf("/repos/%s/%s/activity?per_page=100&page=%d", parts[1], parts[2], page), &batch); err != nil {
+			if page == 1 {
+				return nil, err
+			}
+			truncated = append(truncated, fmt.Sprintf("activity stopped at page %d: %v", page, err))
+			break
 		}
 		acts = append(acts, batch...)
 		if len(batch) < 100 || batch[len(batch)-1].Timestamp.Before(from) {
@@ -77,6 +117,7 @@ func (g *GitHub) Commits(repo string, from, to time.Time) ([]verify.Commit, erro
 		}
 	}
 	out := []verify.Commit{}
+	compares, skipped := 0, 0
 	for _, a := range acts {
 		if a.Timestamp.Before(from) || a.Timestamp.After(to) {
 			continue
@@ -86,17 +127,33 @@ func (g *GitHub) Commits(repo string, from, to time.Time) ([]verify.Commit, erro
 		}
 		c := verify.Commit{SHA: a.After, PushedAt: a.Timestamp}
 		if a.Before != "" && strings.Trim(a.Before, "0") != "" {
-			var cmp struct {
-				Files []struct{ Additions, Deletions int } `json:"files"`
-			}
-			if err := g.get(fmt.Sprintf("/repos/%s/%s/compare/%s...%s", parts[1], parts[2], a.Before, a.After), &cmp); err == nil {
-				for _, f := range cmp.Files {
-					c.Additions += f.Additions
-					c.Deletions += f.Deletions
+			if compares >= maxCmp || ctx.Err() != nil {
+				skipped++
+			} else {
+				compares++
+				var cmp struct {
+					Files []struct{ Additions, Deletions int } `json:"files"`
 				}
+				err := g.get(ctx, fmt.Sprintf("/repos/%s/%s/compare/%s...%s", parts[1], parts[2], a.Before, a.After), &cmp)
+				switch {
+				case err == nil:
+					for _, f := range cmp.Files {
+						c.Additions += f.Additions
+						c.Deletions += f.Deletions
+					}
+				case ctx.Err() != nil:
+					skipped++
+				}
+				// other compare errors (e.g. a force push's base is gone) leave counts at 0, as before
 			}
 		}
 		out = append(out, c)
+	}
+	if skipped > 0 {
+		truncated = append(truncated, fmt.Sprintf("line counts missing for %d pushes (limit %d compares, deadline %v)", skipped, maxCmp, d))
+	}
+	if len(truncated) > 0 {
+		return out, fmt.Errorf("%w: %s", ErrTruncated, strings.Join(truncated, "; "))
 	}
 	return out, nil
 }

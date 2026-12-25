@@ -29,21 +29,49 @@ type GitEvidence interface {
 }
 
 type Server struct {
-	path        string
-	DB          *sql.DB
-	Now         func() time.Time
-	Git         GitEvidence // nil disables git checks
-	AuditRate   float64     // fraction of clean submissions still sent to human review
-	Rand        func() float64
-	Webhook     string // POSTed on review status changes
-	OpenSignup  bool
-	SyncWindow  time.Duration // how old a synced minute may be (anti-backfill)
-	OAuth       *OAuth        // nil disables provider login
-	PublicURL   string        // e.g. https://vibetime.hackclub.com
+	path       string
+	DB         *sql.DB
+	Now        func() time.Time
+	Git        GitEvidence // nil disables git checks
+	AuditRate  float64     // fraction of clean submissions still sent to human review
+	Rand       func() float64
+	Webhook    string // POSTed on review status changes
+	OpenSignup bool
+	SyncWindow time.Duration // how old a synced minute may be (anti-backfill)
+	OAuth      *OAuth        // nil disables provider login
+	PublicURL  string        // e.g. https://vibetime.hackclub.com
+	// WebhookSecret, when set, signs every webhook with an X-Vibetime-Signature header
+	// (t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">). Empty sends unsigned webhooks.
+	WebhookSecret string
+	// TrustProxy takes the client address from the last X-Forwarded-For entry (set it only
+	// behind a reverse proxy that writes that header). It feeds per-address limits.
+	TrustProxy bool
+	// MaxLiveStreamsPerIP caps open live (SSE) streams per client address; 0 = no cap.
+	MaxLiveStreamsPerIP int
+	// LiveDebounce is the least time between two stats computations for one profile's live
+	// viewers; every viewer of the profile shares each computation.
+	LiveDebounce time.Duration
+	// SubmitConcurrency caps submissions decoded and verified at once (503 when full).
+	SubmitConcurrency int
+
 	hub         hub
 	rlMu        sync.Mutex
 	recent      map[int64][]time.Time
+	syncBuckets map[syncKey]*bucket
+	rlSwept     time.Time
 	webhookWait sync.WaitGroup
+
+	submitOnce sync.Once
+	submitSem  chan struct{}
+
+	liveMu     sync.Mutex
+	liveIPs    map[string]int
+	liveCache  map[int64]*liveEntry
+	liveStop   chan struct{}
+	liveClosed bool
+
+	// beforeOAuthInsert, when set (tests), runs between picking a handle and inserting it.
+	beforeOAuthInsert func(handle string)
 }
 
 const schema = `
@@ -82,10 +110,21 @@ func Open(path string) (*Server, error) {
 		db.Exec(`ALTER TABLE minutes ADD COLUMN ` + c + ` INTEGER NOT NULL DEFAULT 0`)
 	}
 	db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS users_oauth ON users(oauth_sub)`)
+	// Who reviewed a submission and when (added later: tolerate databases that predate it).
+	for _, c := range [][2]string{{"reviewer_id", "INTEGER"}, {"reviewed_at", "INTEGER"}} {
+		if err := ensureColumn(db, "submissions", c[0], c[1]); err != nil {
+			return nil, err
+		}
+	}
+	// Submit looks up the first time each bundle head was committed.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS commitments_head ON commitments(user_id, device, head, received_at)`); err != nil {
+		return nil, err
+	}
 	if _, err := db.Exec(importSchema); err != nil {
 		return nil, err
 	}
-	return &Server{path: path, DB: db, Now: time.Now, AuditRate: 0.05, SyncWindow: 15 * time.Minute, Rand: randFloat}, nil
+	return &Server{path: path, DB: db, Now: time.Now, AuditRate: 0.05, SyncWindow: 15 * time.Minute, Rand: randFloat,
+		MaxLiveStreamsPerIP: 5, LiveDebounce: 2 * time.Second, SubmitConcurrency: 4}, nil
 }
 
 func randFloat() float64 {
@@ -94,7 +133,33 @@ func randFloat() float64 {
 	return float64(uint64(b[0])<<48|uint64(b[1])<<40|uint64(b[2])<<32|uint64(b[3])<<24|uint64(b[4])<<16|uint64(b[5])<<8|uint64(b[6])) / float64(uint64(1)<<56)
 }
 
-func (s *Server) Close() error { s.webhookWait.Wait(); return s.DB.Close() }
+// Close ends live streams, waits for pending webhooks and closes the database. Call it only
+// after the HTTP server has stopped serving (http.Server.Shutdown has returned).
+func (s *Server) Close() error { s.CloseLive(); s.webhookWait.Wait(); return s.DB.Close() }
+
+// ensureColumn adds a column unless the table already has it.
+func ensureColumn(db *sql.DB, table, col, def string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, col) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + def)
+	return err
+}
 
 func (s *Server) Handler() http.Handler {
 	m := http.NewServeMux()
@@ -252,6 +317,11 @@ func (s *Server) sync(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 400, "bad device or head")
 		return
 	}
+	if !s.allowSync(u.ID, in.Device) {
+		w.Header().Set("Retry-After", strconv.Itoa(int(SyncRefill/time.Second)))
+		fail(w, 429, "syncing too often; try again shortly")
+		return
+	}
 	now := s.Now()
 	tx, err := s.DB.Begin()
 	if err != nil {
@@ -260,22 +330,38 @@ func (s *Server) sync(w http.ResponseWriter, r *http.Request, u user) {
 	}
 	defer tx.Rollback()
 	// D1: the server's receive time is the anchor for everything this head covers.
-	tx.Exec(`INSERT INTO commitments(user_id, device, head, count, received_at) VALUES(?,?,?,?,?)`, u.ID, in.Device, in.Head, in.Count, now.UnixNano())
+	if _, err := tx.Exec(`INSERT INTO commitments(user_id, device, head, count, received_at) VALUES(?,?,?,?,?)`, u.ID, in.Device, in.Head, in.Count, now.UnixNano()); err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
 	accepted, rejected := 0, 0
 	oldest := now.Add(-s.SyncWindow).Truncate(time.Minute).Unix()
-	for _, m := range in.Minutes {
+	projects := map[string]bool{}
+	for i, m := range in.Minutes {
 		// A2: minutes may only be reported while they are fresh; history can't be backfilled.
-		if m.Minute%60 != 0 || m.Minute < oldest || m.Minute > now.Unix() || m.Project == "" || len(m.Project) > 200 {
+		if i >= MaxSyncMinutes || m.Minute%60 != 0 || m.Minute < oldest || m.Minute > now.Unix() || m.Project == "" || len(m.Project) > 200 {
 			rejected++
 			continue
 		}
+		if !projects[m.Project] {
+			if len(projects) >= MaxSyncProjects {
+				rejected++
+				continue
+			}
+			projects[m.Project] = true
+		}
+		// At most 60s per (project, minute): the row is keyed by it, so a repeat replaces it.
 		sec := min(max(m.Seconds, 0), 60)
 		clamp := func(n int) int { return min(max(n, 0), 10000) }
-		tx.Exec(`INSERT INTO minutes(user_id, device, project, minute, seconds, prompts, ai_lines, human_edits, hands_on, steering, watching) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+		_, err := tx.Exec(`INSERT INTO minutes(user_id, device, project, minute, seconds, prompts, ai_lines, human_edits, hands_on, steering, watching) VALUES(?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_id, device, project, minute) DO UPDATE SET seconds = excluded.seconds, prompts = excluded.prompts,
 			ai_lines = excluded.ai_lines, human_edits = excluded.human_edits, hands_on = excluded.hands_on, steering = excluded.steering,
 			watching = excluded.watching`, u.ID, in.Device, m.Project, m.Minute, sec, clamp(m.Prompts), clamp(m.AILines), clamp(m.HumanEdits),
 			min(max(m.HandsOn, 0), 60), min(max(m.Steering, 0), 60), min(max(m.Watching, 0), 60))
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
 		accepted++
 	}
 	if err := tx.Commit(); err != nil {
@@ -391,7 +477,8 @@ func (s *Server) badge(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// live streams stats over SSE whenever the user syncs.
+// live streams stats over SSE whenever the user syncs. Every viewer of a profile shares one
+// stats computation per update (see livePayload).
 func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.visible(w, r)
 	if !ok {
@@ -402,29 +489,54 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "streaming unsupported")
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	stop, open := s.liveStopCh()
+	if !open {
+		fail(w, 503, "server is shutting down")
+		return
+	}
+	ip := s.clientIP(r)
+	if !s.liveAcquireIP(ip) {
+		fail(w, 429, "too many live streams from this address")
+		return
+	}
+	defer s.liveReleaseIP(ip)
 	ch := s.hub.subscribe(u.ID)
 	if ch == nil {
 		fail(w, 503, "too many live viewers for this profile")
 		return
 	}
-	defer s.hub.unsubscribe(u.ID, ch)
-	send := func() {
-		st, _ := s.UserStats(u)
-		b, _ := json.Marshal(st)
+	defer s.liveUnsubscribe(u.ID, ch)
+	// The stream outlives any server Read/WriteTimeout: clear the connection deadlines so
+	// they don't cut it off (errors mean the writer doesn't support it, e.g. in tests).
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Time{})
+	rc.SetWriteDeadline(time.Time{})
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	send := func() bool {
+		b, ok := s.livePayload(r.Context(), stop, u)
+		if !ok {
+			return false
+		}
 		w.Write([]byte("data: " + string(b) + "\n\n"))
 		fl.Flush()
+		return true
 	}
-	send()
+	if !send() {
+		return
+	}
 	keep := time.NewTicker(25 * time.Second)
 	defer keep.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-stop:
+			return
 		case <-ch:
-			send()
+			if !send() {
+				return
+			}
 		case <-keep.C:
 			w.Write([]byte(": keepalive\n\n"))
 			fl.Flush()
@@ -438,6 +550,9 @@ const MaxLiveViewers = 50
 type hub struct {
 	mu   sync.Mutex
 	subs map[int64]map[chan struct{}]bool
+	// gen changes whenever a profile with viewers gets new data; seq makes every value unique.
+	gen map[int64]uint64
+	seq uint64
 }
 
 func (h *hub) subscribe(id int64) chan struct{} {
@@ -448,9 +563,12 @@ func (h *hub) subscribe(id int64) chan struct{} {
 	}
 	if h.subs == nil {
 		h.subs = map[int64]map[chan struct{}]bool{}
+		h.gen = map[int64]uint64{}
 	}
 	if h.subs[id] == nil {
 		h.subs[id] = map[chan struct{}]bool{}
+		h.seq++
+		h.gen[id] = h.seq
 	}
 	ch := make(chan struct{}, 1)
 	h.subs[id][ch] = true
@@ -461,17 +579,39 @@ func (h *hub) unsubscribe(id int64, ch chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.subs[id], ch)
+	if len(h.subs[id]) == 0 {
+		delete(h.subs, id)
+		delete(h.gen, id)
+	}
 }
 
 func (h *hub) publish(id int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if len(h.subs[id]) == 0 {
+		return
+	}
+	h.seq++
+	h.gen[id] = h.seq
 	for ch := range h.subs[id] {
 		select {
 		case ch <- struct{}{}:
 		default: // already pending
 		}
 	}
+}
+
+// generation identifies the profile's current data for its viewers (0 = no viewers).
+func (h *hub) generation(id int64) uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.gen[id]
+}
+
+func (h *hub) viewers(id int64) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs[id])
 }
 
 // ---- submissions
@@ -499,6 +639,7 @@ type Submission struct {
 	Risk            int           `json:"risk"`
 	Result          verify.Result `json:"result"`
 	Note            string        `json:"note"`
+	ReviewedAt      *time.Time    `json:"reviewed_at,omitempty"` // last human review
 	Links           []chain.Link  `json:"links,omitempty"`
 	// Unified carries what a Unified Projects DB record needs (code URL, approved hours,
 	// justification, review link); programs map these keys onto their Airtable fields.
@@ -518,6 +659,18 @@ type UnifiedRecord struct {
 }
 
 func (s *Server) submit(w http.ResponseWriter, r *http.Request, u user) {
+	// Rate limit and bound concurrency before decoding: a bundle can be 32MB.
+	if !s.allowSubmit(u.ID) {
+		fail(w, 429, "too many submissions; try again in a minute")
+		return
+	}
+	release, ok := s.acquireSubmit()
+	if !ok {
+		w.Header().Set("Retry-After", "5")
+		fail(w, 503, "busy verifying other submissions; try again shortly")
+		return
+	}
+	defer release()
 	var in SubmitRequest
 	if !decode(w, r, &in, 32<<20) {
 		return
@@ -534,28 +687,19 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 413, "bundle too large; submit a shorter window")
 		return
 	}
-	if !s.allowSubmit(u.ID) {
-		fail(w, 429, "too many submissions; try again in a minute")
-		return
-	}
-	rows, err := s.DB.Query(`SELECT head, received_at FROM commitments WHERE user_id = ? AND device = ?`, u.ID, in.Device)
+	cs, err := s.commitmentsFor(u.ID, in.Device, in.From, in.To, in.Links)
 	if err != nil {
 		fail(w, 500, err.Error())
 		return
 	}
-	var cs []verify.Commitment
-	for rows.Next() {
-		var c verify.Commitment
-		var ns int64
-		rows.Scan(&c.Head, &ns)
-		c.ReceivedAt = time.Unix(0, ns)
-		cs = append(cs, c)
-	}
-	rows.Close()
 
 	q := verify.Request{Project: in.Project, Repo: in.Repo, From: in.From, To: in.To, Prev: in.Prev, Links: in.Links, Commitments: cs}
 	if s.Git != nil && in.Repo != "" {
-		q.Commits, q.GitErr = s.Git.Commits(in.Repo, in.From, in.To.Add(24*time.Hour))
+		if g, ok := s.Git.(gitEvidenceContext); ok {
+			q.Commits, q.GitErr = g.CommitsContext(r.Context(), in.Repo, in.From, in.To.Add(24*time.Hour))
+		} else {
+			q.Commits, q.GitErr = s.Git.Commits(in.Repo, in.From, in.To.Add(24*time.Hour))
+		}
 	}
 	res := verify.Verify(q)
 	// Hack Club Auth says whether the person can take part in YSWS programs (age, verification).
@@ -629,16 +773,20 @@ func (s *Server) submit(w http.ResponseWriter, r *http.Request, u user) {
 func (s *Server) loadSubmission(id int64, withBundle bool) (Submission, int64) {
 	var sub Submission
 	var uid, from, to int64
-	var approved sql.NullInt64
+	var approved, reviewedAt sql.NullInt64
 	var resJSON, bundle string
-	err := s.DB.QueryRow(`SELECT s.id, u.handle, s.user_id, s.project, s.repo, s.from_ts, s.to_ts, s.status, s.verified_seconds, s.approved_seconds, s.risk, s.result, s.bundle, s.note
-		FROM submissions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`, id).Scan(&sub.ID, &sub.Handle, &uid, &sub.Project, &sub.Repo, &from, &to, &sub.Status, &sub.VerifiedSeconds, &approved, &sub.Risk, &resJSON, &bundle, &sub.Note)
+	err := s.DB.QueryRow(`SELECT s.id, u.handle, s.user_id, s.project, s.repo, s.from_ts, s.to_ts, s.status, s.verified_seconds, s.approved_seconds, s.risk, s.result, s.bundle, s.note, s.reviewed_at
+		FROM submissions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`, id).Scan(&sub.ID, &sub.Handle, &uid, &sub.Project, &sub.Repo, &from, &to, &sub.Status, &sub.VerifiedSeconds, &approved, &sub.Risk, &resJSON, &bundle, &sub.Note, &reviewedAt)
 	if err != nil {
 		return sub, 0
 	}
 	sub.From, sub.To = time.Unix(from, 0).UTC(), time.Unix(to, 0).UTC()
 	if approved.Valid {
 		sub.ApprovedSeconds = &approved.Int64
+	}
+	if reviewedAt.Valid {
+		t := time.Unix(reviewedAt.Int64, 0).UTC()
+		sub.ReviewedAt = &t
 	}
 	json.Unmarshal([]byte(resJSON), &sub.Result)
 	sub.Unified = s.unified(sub, uid)
@@ -720,10 +868,57 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request, u user) {
 		fail(w, 400, "status must be approved, partial or rejected")
 		return
 	}
-	s.DB.Exec(`UPDATE submissions SET status = ?, approved_seconds = ?, note = ? WHERE id = ?`, in.Status, in.ApprovedSeconds, in.Note, id)
+	if code, msg := s.applyReview(id, owner, sub.Status, in.Status, in.ApprovedSeconds, in.Note, u.ID); code != 0 {
+		fail(w, code, msg)
+		return
+	}
 	sub, _ = s.loadSubmission(id, false)
 	s.notify(sub)
 	writeJSON(w, 200, sub)
+}
+
+// applyReview records a review decision in one transaction. A rejected submission's minutes
+// are released (dedupe ignores rejected submissions), so before it is credited again its
+// minutes are checked against everything credited since; if any is now taken the review is
+// refused rather than crediting the same time twice. It returns 0 on success.
+func (s *Server) applyReview(id, owner int64, from, to string, approved int64, note string, reviewer int64) (int, string) {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return 500, err.Error()
+	}
+	defer tx.Rollback()
+	if from == "rejected" && to != "rejected" {
+		rows, err := tx.Query(`SELECT minute, seconds FROM credited WHERE submission_id = ?`, id)
+		if err != nil {
+			return 500, err.Error()
+		}
+		res := verify.Result{Minutes: map[int64]int64{}}
+		for rows.Next() {
+			var m, sec int64
+			if err := rows.Scan(&m, &sec); err != nil {
+				rows.Close()
+				return 500, err.Error()
+			}
+			res.Minutes[m] += sec
+		}
+		rows.Close()
+		if removed := s.dedupe(tx, owner, &res); removed > 0 {
+			return 409, fmt.Sprintf("%.1fh of this submission has since been credited to another submission; it can't be credited again", float64(removed)/3600)
+		}
+	}
+	// Compare-and-set on the status read before, so two reviewers can't race each other.
+	out, err := tx.Exec(`UPDATE submissions SET status = ?, approved_seconds = ?, note = ?, reviewer_id = ?, reviewed_at = ? WHERE id = ? AND status = ?`,
+		to, approved, note, reviewer, s.Now().Unix(), id, from)
+	if err != nil {
+		return 500, err.Error()
+	}
+	if n, _ := out.RowsAffected(); n != 1 {
+		return 409, "submission changed during review; reload and try again"
+	}
+	if err := tx.Commit(); err != nil {
+		return 500, err.Error()
+	}
+	return 0, ""
 }
 
 // notify posts the submission to the program webhook (YSWS / Unified Projects DB).
@@ -732,6 +927,10 @@ func (s *Server) notify(sub Submission) {
 		return
 	}
 	b, _ := json.Marshal(sub)
+	var sig string
+	if s.WebhookSecret != "" {
+		sig = SignWebhook(s.WebhookSecret, s.Now().Unix(), b)
+	}
 	s.webhookWait.Add(1)
 	go func() {
 		defer s.webhookWait.Done()
@@ -739,6 +938,9 @@ func (s *Server) notify(sub Submission) {
 		defer cancel()
 		req, _ := http.NewRequestWithContext(ctx, "POST", s.Webhook, strings.NewReader(string(b)))
 		req.Header.Set("Content-Type", "application/json")
+		if sig != "" {
+			req.Header.Set(WebhookSignatureHeader, sig)
+		}
 		if r, err := http.DefaultClient.Do(req); err == nil {
 			r.Body.Close()
 		}
@@ -843,6 +1045,7 @@ func (s *Server) allowSubmit(uid int64) bool {
 		s.recent = map[int64][]time.Time{}
 	}
 	now := s.Now()
+	s.sweepLocked(now)
 	keep := s.recent[uid][:0]
 	for _, t := range s.recent[uid] {
 		if now.Sub(t) < time.Minute {
