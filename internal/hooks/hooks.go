@@ -28,8 +28,7 @@ func defaultRelevanceFor(cwd, prompt string) *int {
 	if v == nil {
 		return nil
 	}
-	r := substance.Relevance(prompt, v)
-	return &r
+	return substance.Score(prompt, v) // nil when the prompt has too few words to judge
 }
 
 var testCmd = regexp.MustCompile(`(?:^|[\s;&|(])(?:go test|cargo (?:test|nextest)|npm (?:run )?test|npm t|yarn test|pnpm (?:run )?test|bun test|npx (?:jest|vitest)|jest|vitest|pytest|python3? -m (?:pytest|unittest)|tox|make (?:test|check)|mvn (?:\S+ )*test|gradlew? (?:\S+ )*test|dotnet test|rspec|bundle exec rspec|phpunit|mix test|swift test|deno test|zig build test|ctest)(?:\s|$)`)

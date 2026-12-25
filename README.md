@@ -160,6 +160,11 @@ vibetime-server -addr :8080 -db vibetime.db -public-url https://vibetime.example
 vibetime-server -db vibetime.db -add-reviewer fraudsquad   # prints a reviewer token
 ```
 
+- `-public-url` must be `https://` (plain `http://` only for localhost) whenever login is on; the server refuses to start otherwise.
+- Behind a reverse proxy, add `-trust-proxy` so rate limits and the live-stream cap (5 per address) see each viewer's own address. Without it, loopback and private addresses aren't capped.
+- `-webhook-secret` (or `WEBHOOK_SECRET`) signs each webhook with `X-Vibetime-Signature: t=<unix>,v1=<hex>`, an HMAC-SHA256 of `<t>.<body>`. Without a secret, webhooks go unsigned as before.
+- Stop it with Ctrl-C or SIGTERM: it finishes running requests and closes live streams before closing the database.
+
 | Path | What |
 |---|---|
 | `/u/<handle>` | public profile, live over SSE |
