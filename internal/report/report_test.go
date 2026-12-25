@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/IzieStratt/vibetime/internal/event"
 )
@@ -110,10 +111,76 @@ func TestRenderShowsUnverified(t *testing.T) {
 	evs := []event.Event{
 		{Time: t0, Kind: event.Prompt, Project: "a"},
 		{Time: t0.Add(3 * time.Minute), Kind: event.Active},
+		{Time: t0.Add(8 * time.Minute), Kind: event.Active},
+		{Time: t0.Add(11*time.Minute + 30*time.Second), Kind: event.Active},
 		{Time: t0.Add(12 * time.Minute), Kind: event.Stop, Project: "a"},
 	}
 	out := Render(evs, t0.Add(time.Hour), 7, time.UTC)
 	if !strings.Contains(out, "Unverified (over the caps, not counted): 7m") {
 		t.Fatalf("missing unverified line:\n%s", out)
+	}
+}
+
+// Excess from a prompt before the report's range only counts from the range's start.
+func TestUnverifiedClippedToRange(t *testing.T) {
+	now := time.Date(2026, 11, 19, 10, 0, 0, 0, time.UTC)
+	p := time.Date(2026, 11, 18, 23, 50, 0, 0, time.UTC)
+	evs := []event.Event{{Time: p, Kind: event.Prompt, Project: "a"}}
+	for _, m := range []int{3, 8, 13, 18} {
+		evs = append(evs, event.Event{Time: p.Add(time.Duration(m) * time.Minute), Kind: event.Active})
+	}
+	evs = append(evs, event.Event{Time: p.Add(30 * time.Minute), Kind: event.Stop, Project: "a"})
+	// credited 23:50–23:55; excess 23:55–00:09, of which 9m fall on Nov 19
+	out := Render(evs, now, 1, utc)
+	if !strings.Contains(out, "Unverified (over the caps, not counted): 9m") {
+		t.Fatalf("want 9m unverified inside the range:\n%s", out)
+	}
+}
+
+// Calendar days, not 24h blocks: the day DST starts has only 23 hours.
+func TestDaysBetweenAcrossDST(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip(err)
+	}
+	start := time.Date(2026, 3, 7, 0, 0, 0, 0, ny) // DST starts Mar 8, 2:00
+	cases := []struct {
+		t    time.Time
+		want int
+	}{
+		{time.Date(2026, 3, 7, 23, 59, 0, 0, ny), 0},
+		{time.Date(2026, 3, 8, 0, 30, 0, 0, ny), 1},
+		{time.Date(2026, 3, 9, 0, 30, 0, 0, ny), 2},
+		{time.Date(2026, 3, 10, 0, 0, 0, 0, ny), 3},
+	}
+	for _, c := range cases {
+		if got := daysBetween(start, c.t, ny); got != c.want {
+			t.Errorf("%v: got %d want %d", c.t, got, c.want)
+		}
+	}
+	// and in Render: 5 minutes just after midnight on Mar 9 land in Mar 9's sparkline slot
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, ny)
+	var evs []event.Event
+	for i := 0; i <= 5; i++ {
+		evs = append(evs, event.Event{Time: time.Date(2026, 3, 9, 0, 30+i, 0, 0, ny), Kind: event.Heartbeat, Project: "p"})
+	}
+	out := Render(evs, now, 4, ny) // slots: Mar 7, 8, 9, 10
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "Total") {
+			r := []rune(line)
+			if got := string(r[len(r)-4:]); got != "  █ " {
+				t.Fatalf("sparkline %q, want activity in the Mar 9 slot", got)
+			}
+		}
+	}
+}
+
+func TestTruncateRunes(t *testing.T) {
+	got := truncate(strings.Repeat("日本", 20), 10)
+	if !utf8.ValidString(got) || utf8.RuneCountInString(got) != 10 || !strings.HasSuffix(got, "…") {
+		t.Fatalf("truncate %q", got)
+	}
+	if truncate("プロジェクト", 24) != "プロジェクト" {
+		t.Fatal("short multibyte name must not be cut")
 	}
 }

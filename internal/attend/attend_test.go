@@ -327,9 +327,10 @@ func TestFailPassLoopNeedsPromptBetween(t *testing.T) {
 
 func TestUnverifiedCapturesCappedExcess(t *testing.T) {
 	m := time.Minute
-	// prompt, user present, agent finishes only at minute 12: 5m credited, 7m beyond the cap.
+	// prompt, user present throughout, agent finishes only at minute 12: 5m credited, 7m
+	// beyond the cap.
 	stop := at(12, event.Stop, "a")
-	evs := []event.Event{at(0, event.Prompt, "a"), at(3, event.Active, ""), stop}
+	evs := []event.Event{at(0, event.Prompt, "a"), at(3, event.Active, ""), at(8, event.Active, ""), at(11.5, event.Active, ""), stop}
 	// the stop is outside the 5m window, so presence (minute 3) qualifies the prompt
 	if got := Compute(evs, Default)["a"]; got != 5*m {
 		t.Fatalf("credited %v want 5m", got)
@@ -401,5 +402,96 @@ func TestFakeInputVoidsPresence(t *testing.T) {
 	}
 	if ft := FakeTime(fake("jiggler-app")); ft["jiggler-app"] != 6*time.Minute {
 		t.Fatal(ft)
+	}
+}
+
+// Two prompts at the same instant must not each run to the full window: the gap ends at the
+// first event strictly after them, and no minute is credited twice.
+func TestSameTimestampNoDoubleCount(t *testing.T) {
+	evs := []event.Event{at(0, event.Prompt, "a"), at(0, event.Prompt, "a"), at(0.5, event.Active, ""), at(1, event.Heartbeat, "a")}
+	if got := Compute(evs, Default)["a"]; got != time.Minute {
+		t.Fatalf("got %v want 1m", got)
+	}
+	// duplicate heartbeats too
+	evs = []event.Event{at(0, event.Heartbeat, "a"), at(0, event.Heartbeat, "b"), at(1, event.Heartbeat, "a")}
+	if got := Total(Compute(evs, Default)); got != time.Minute {
+		t.Fatalf("got %v want 1m", got)
+	}
+	for p, mins := range Minutes(append(evs, at(0, event.Prompt, "a"), at(0, event.Prompt, "b")), Default) {
+		for m, d := range mins {
+			if d > time.Minute {
+				t.Errorf("%s minute %d credited %v", p, m, d)
+			}
+		}
+	}
+}
+
+// The Active minute produced by the prompt's own Enter keypress is no proof you stayed.
+func TestPromptKeypressIsNotPresence(t *testing.T) {
+	evs := []event.Event{at(0, event.Prompt, "a"), at(0.2, event.Active, ""), at(120, event.Stop, "a")}
+	if got := Compute(evs, Default)["a"]; got != 0 {
+		t.Errorf("walked away after prompting, got %v credited", got)
+	}
+	if got := Unverified(evs, Default)["a"]; got != 0 {
+		t.Errorf("walked away after prompting, got %v unverified", got)
+	}
+	// presence a minute later still counts
+	if got := Compute(append(evs, at(1.5, event.Active, "")), Default)["a"]; got != 5*time.Minute {
+		t.Errorf("stayed: got %v want 5m", got)
+	}
+}
+
+// Unverified excess ends at the last presence after the cap, not at the agent's Stop.
+func TestUnverifiedEndsAtLastPresence(t *testing.T) {
+	evs := []event.Event{at(0, event.Prompt, "a"), at(3, event.Active, ""), at(9, event.Active, ""), at(60, event.Stop, "a")}
+	if got := Unverified(evs, Default)["a"]; got != 5*time.Minute { // 5 → 9+1
+		t.Errorf("got %v want 5m", got)
+	}
+	// clipped to a range
+	if got := UnverifiedBetween(evs, Default, t0.Add(7*time.Minute), t0.Add(time.Hour))["a"]; got != 3*time.Minute {
+		t.Errorf("between: got %v want 3m", got)
+	}
+}
+
+// A low-effort prompt in one project doesn't make another project's prompt a "repeat".
+func TestLowEffortRepeatsPerProject(t *testing.T) {
+	low := func(min float64, p string) event.Event { e := at(min, event.Prompt, p); e.PromptLen = 5; return e }
+	evs := []event.Event{low(0, "a"), at(2, event.Active, ""), low(6, "b"), at(10, event.Heartbeat, "b")}
+	if got := Compute(evs, Default)["b"]; got != 4*time.Minute {
+		t.Errorf("b: got %v want 4m", got)
+	}
+	// a real repeat in the same project is still capped
+	evs = []event.Event{low(0, "a"), at(2, event.Active, ""), low(6, "a"), at(10, event.Heartbeat, "a")}
+	if got := Compute(evs, Default)["a"]; got != 5*time.Minute {
+		t.Errorf("a: got %v want 5m (repeat earns nothing without evidence in its 1m)", got)
+	}
+}
+
+func manyLoops(n int) (tl, tests []event.Event) {
+	for k := 0; k < n; k++ {
+		b := float64(k * 3)
+		tl = append(tl, at(b+1, event.Prompt, "a"))
+		tests = append(tests, testRun(b, "go-test", false), testRun(b+2, "go-test", true))
+	}
+	return tl, tests
+}
+
+func TestLoopPromptsScales(t *testing.T) {
+	tl, tests := manyLoops(20000)
+	start := time.Now()
+	got := loopPrompts(tl, tests)
+	if len(got) != 20000 {
+		t.Fatalf("marked %d loops, want 20000", len(got))
+	}
+	if el := time.Since(start); el > time.Second { // ~4ms here (~0.2s with -race); the quadratic version took over 2s
+		t.Fatalf("loopPrompts took %v for 20k loops", el)
+	}
+}
+
+func BenchmarkLoopPrompts(b *testing.B) {
+	tl, tests := manyLoops(20000)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		loopPrompts(tl, tests)
 	}
 }

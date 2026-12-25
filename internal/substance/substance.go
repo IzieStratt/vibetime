@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -23,6 +25,10 @@ const (
 	TrivialRelevance = 150
 	// SubstantiveRelevance is the bar for think-time credit before a prompt.
 	SubstantiveRelevance = 500
+
+	// MinTokens is how many distinct tokens a prompt needs before its relevance means
+	// anything; with fewer, Score reports it as unknown.
+	MinTokens = 3
 
 	vocabMax    = 50000
 	maxFiles    = 300
@@ -37,15 +43,24 @@ func init() {
 	}
 }
 
-// Tokens lowercases text and returns runs of [a-z0-9_] of length >= 3 that do not start with
-// a digit, minus stopwords. Non-ASCII characters are separators.
+// unspaced reports whether r belongs to a script written without spaces between words (Chinese,
+// Japanese, Thai, ...). Such runs can't be split into words here, so they never become tokens;
+// they do separate the words around them ("syncerのバグ" still yields "syncer").
+func unspaced(r rune) bool {
+	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao,
+		unicode.Khmer, unicode.Myanmar, unicode.Tibetan) || r == 'ー' // katakana prolonged sound mark is Common
+}
+
+// Tokens lowercases text and returns runs of letters, digits, marks and '_' that are at least
+// 3 characters long, do not start with a digit and are not stopwords. Any script counts
+// ("naïve", "функция"), except scripts written without spaces, which are skipped.
 func Tokens(text string) []string {
 	var out []string
 	for _, run := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_')
+		return unspaced(r) || !(unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || r == '_')
 	}) {
-		run = strings.TrimLeft(run, "0123456789")
-		if len(run) >= 3 && !stop[run] {
+		run = strings.TrimLeftFunc(run, func(r rune) bool { return unicode.IsDigit(r) || unicode.IsMark(r) })
+		if utf8.RuneCountInString(run) >= 3 && !stop[run] {
 			out = append(out, run)
 		}
 	}
@@ -67,6 +82,26 @@ func (v Vocab) Add(text string) {
 
 // Relevance returns 0..1000: the per-mille of distinct prompt tokens found in v.
 func Relevance(prompt string, v Vocab) int {
+	r, _ := relevance(prompt, v)
+	return r
+}
+
+// Score is Relevance, or nil (unknown) when v is nil or the prompt has fewer than MinTokens
+// distinct tokens: a prompt that is mostly in a script without spaces, or a couple of words,
+// can't be judged by vocabulary, so only its length should decide.
+func Score(prompt string, v Vocab) *int {
+	if v == nil {
+		return nil
+	}
+	r, n := relevance(prompt, v)
+	if n < MinTokens {
+		return nil
+	}
+	return &r
+}
+
+// relevance returns the per-mille score and the number of distinct tokens it rests on.
+func relevance(prompt string, v Vocab) (int, int) {
 	seen := map[string]bool{}
 	hit := 0
 	for _, t := range Tokens(prompt) {
@@ -79,9 +114,9 @@ func Relevance(prompt string, v Vocab) int {
 		}
 	}
 	if len(seen) == 0 {
-		return 0
+		return 0, 0
 	}
-	return 1000 * hit / len(seen)
+	return 1000 * hit / len(seen), len(seen)
 }
 
 // Trivial reports whether a prompt of n characters with the given relevance is "try again"-grade.
@@ -102,12 +137,22 @@ func ProjectVocab(cwd string, budget time.Duration) Vocab {
 	if err != nil {
 		return nil
 	}
+	return vocabFrom(ctx, cwd, out)
+}
+
+// vocabFrom reads the files in list (NUL-separated, relative to cwd). It returns nil when ctx
+// ends before the scan finishes: a partial vocabulary would understate relevance, and unknown
+// is better than wrong.
+func vocabFrom(ctx context.Context, cwd string, list []byte) Vocab {
 	type f struct {
 		path string
 		mod  time.Time
 	}
 	var files []f
-	for _, p := range bytes.Split(out, []byte{0}) {
+	for _, p := range bytes.Split(list, []byte{0}) {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if len(p) == 0 {
 			continue
 		}
@@ -119,7 +164,10 @@ func ProjectVocab(cwd string, budget time.Duration) Vocab {
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
 	v := Vocab{}
 	for i, fl := range files {
-		if i >= maxFiles || ctx.Err() != nil || len(v) >= vocabMax {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if i >= maxFiles || len(v) >= vocabMax {
 			break
 		}
 		b, err := os.ReadFile(fl.path)
