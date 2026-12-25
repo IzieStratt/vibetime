@@ -112,7 +112,7 @@ func TestInvalidBatchStoresNothing(t *testing.T) {
 
 func TestPluginsCannotFakePresence(t *testing.T) {
 	h, s := guarded(t)
-	for _, k := range []string{"idle", "active"} {
+	for _, k := range []string{"idle", "active", "agent_driving", "fake_input"} {
 		body := `[{"time":"` + now.Format(time.RFC3339) + `","kind":"` + k + `"}]`
 		if w := do(h, "POST", "127.0.0.1:1", "", "application/json", body); w.Code != 400 {
 			t.Errorf("%s accepted: %d", k, w.Code)

@@ -5,6 +5,14 @@
 // event's project when it is no longer than Timeout, or WatchCap after a prompt
 // (the user watching the agent work). Agent-only events (tool calls, AI edits, stop)
 // neither earn nor extend time. An Idle event ends the current gap immediately.
+//
+// While a computer-use agent drives the computer (AgentDriving events), editor activity, edits
+// and prompts are the agent's, not the human's: they earn nothing here and are counted by
+// AgentTime instead.
+//
+// While fake input is seen (FakeInput events from a strong source: a jiggler app or gadget,
+// software-only mouse moves, input on a fixed beat), the presence watcher's Active events
+// prove nothing, so they are ignored. Editor activity, edits and prompts still count.
 package attend
 
 import (
@@ -12,6 +20,7 @@ import (
 	"time"
 
 	"github.com/IzieStratt/vibetime/internal/event"
+	"github.com/IzieStratt/vibetime/internal/fakeinput"
 )
 
 type Config struct {
@@ -134,8 +143,14 @@ func modeSpans(events []event.Event, cfg Config, emitM func(project string, from
 		emitM(p, split, to, Watching)
 	}
 	var tl, stops, actives, tests []event.Event
+	driven := drivenFunc(events)
+	faked := Faked(events)
 	for _, e := range events {
 		switch {
+		case e.IsHumanActivity() && driven(e.Time):
+			// typed or clicked by a computer-use agent: agent activity, not attention
+		case e.Kind == event.Active && faked(e.Time):
+			// input from a jiggler or a script: not proof that anyone was there
 		case e.IsHumanActivity() || e.Kind == event.Idle:
 			tl = append(tl, e)
 		case e.Kind == event.Stop:
@@ -266,6 +281,74 @@ func modeSpans(events []event.Event, cfg Config, emitM func(project string, from
 			}
 		}
 	}
+}
+
+// DrivenWindow is how close to an AgentDriving event a human-looking event must be to count as
+// the agent's. The agent records one AgentDriving per minute while it sees the agent, so this
+// covers the gap between two of them and the agent's last input before its session ends.
+const DrivenWindow = 90 * time.Second
+
+// drivenFunc returns a test for whether a computer-use agent was driving at t.
+func drivenFunc(events []event.Event) func(time.Time) bool {
+	return near(events, func(e event.Event) bool { return e.Kind == event.AgentDriving })
+}
+
+// Faked reports whether a time is within DrivenWindow of a FakeInput event from a strong source
+// (see fakeinput.Strong): presence then proves nothing.
+func Faked(events []event.Event) func(time.Time) bool {
+	return near(events, func(e event.Event) bool { return e.Kind == event.FakeInput && fakeinput.Strong(e.Harness) })
+}
+
+func near(events []event.Event, pick func(event.Event) bool) func(time.Time) bool {
+	var ds []time.Time
+	for _, e := range events {
+		if pick(e) {
+			ds = append(ds, e.Time)
+		}
+	}
+	if len(ds) == 0 {
+		return func(time.Time) bool { return false }
+	}
+	sort.Slice(ds, func(i, j int) bool { return ds[i].Before(ds[j]) })
+	return func(t time.Time) bool {
+		i := sort.Search(len(ds), func(i int) bool { return !ds[i].Before(t.Add(-DrivenWindow)) })
+		return i < len(ds) && !ds[i].After(t.Add(DrivenWindow))
+	}
+}
+
+// AgentTime returns how long each computer-use agent drove the computer, keyed by agent ID
+// (the events' Harness). Each minute with an AgentDriving event counts once. This time is the
+// agent's: it never counts toward attended time.
+func AgentTime(events []event.Event) map[string]time.Duration {
+	return minutesBy(events, event.AgentDriving)
+}
+
+// FakeTime returns, per source (the events' Harness), how many minutes had fake input. Weak
+// sources are included: the report shows them, though they don't void presence.
+func FakeTime(events []event.Event) map[string]time.Duration {
+	return minutesBy(events, event.FakeInput)
+}
+
+func minutesBy(events []event.Event, kind event.Kind) map[string]time.Duration {
+	seen := map[string]map[int64]bool{}
+	out := map[string]time.Duration{}
+	for _, e := range events {
+		if e.Kind != kind {
+			continue
+		}
+		id := e.Harness
+		if id == "" {
+			id = "unknown"
+		}
+		if seen[id] == nil {
+			seen[id] = map[int64]bool{}
+		}
+		if m := e.Time.Truncate(time.Minute).Unix(); !seen[id][m] {
+			seen[id][m] = true
+			out[id] += time.Minute
+		}
+	}
+	return out
 }
 
 // LowEffortWindow is how far back repeated short prompts are remembered.

@@ -188,11 +188,13 @@ const PresenceWindow = 90 * time.Second
 
 // withPresence drops human-activity events (prompts, heartbeats, hand edits, session
 // starts) that have no Active presence event within PresenceWindow. Agent events are kept:
-// they never earn time on their own.
+// they never earn time on their own. Active events while fake input was seen (a jiggler, a
+// script) don't count as presence.
 func withPresence(evs []event.Event) ([]event.Event, int) {
 	var active []time.Time
+	faked := attend.Faked(evs)
 	for _, e := range evs {
-		if e.Kind == event.Active {
+		if e.Kind == event.Active && !faked(e.Time) {
 			active = append(active, e.Time)
 		}
 	}
