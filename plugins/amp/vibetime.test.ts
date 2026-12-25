@@ -70,3 +70,27 @@ test("default export subscribes to every hook and never modifies tool calls", as
     globalThis.fetch = realFetch;
   }
 });
+
+test("every event carries cwd so excluded folders are dropped", () => {
+  for (const [ch, e] of [["session.start", {}], ["tool.result", { tool: "edit_file", input: {} }], ["tool.result", { tool: "Bash" }], ["agent.end", { messages: [] }]] as const) {
+    assert.equal(ev(ch, e)?.cwd, "/home/kid/cs2", ch);
+  }
+});
+
+test("hooks never wait for the agent", async () => {
+  const handlers: Record<string, (...a: any[]) => any> = {};
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = ((() => { calls++; return new Promise(() => {}); }) as any); // agent hangs forever
+  try {
+    plugin({ on: (name: string, h: any) => { handlers[name] = h; } } as any);
+    const slow = Symbol("slow");
+    const timeout = new Promise((r) => setTimeout(() => r(slow), 200));
+    for (const [name, e] of [["agent.start", { message: "hi" }], ["tool.result", { tool: "Bash" }], ["agent.end", { messages: [] }]] as const) {
+      assert.notEqual(await Promise.race([handlers[name](e, {}), timeout]), slow, name);
+    }
+    assert.equal(calls, 3);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

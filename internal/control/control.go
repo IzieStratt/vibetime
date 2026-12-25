@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -39,12 +40,17 @@ type Settings struct {
 // DefaultRetentionDays is how long prompt text is kept when the user has not chosen otherwise.
 const DefaultRetentionDays = 14
 
-// Retention returns the prompt retention in days (0 = keep forever).
+// MaxRetentionDays (100 years) bounds the retention. Far larger values push the scrub cutoff
+// past what int64 nanoseconds can hold, which used to wrap around and scrub everything.
+const MaxRetentionDays = 36500
+
+// Retention returns the prompt retention in days (0 = keep forever). A hand-edited value above
+// MaxRetentionDays is read as MaxRetentionDays.
 func (s Settings) Retention() int {
 	if s.PromptRetentionDays == nil {
 		return DefaultRetentionDays
 	}
-	return *s.PromptRetentionDays
+	return min(*s.PromptRetentionDays, MaxRetentionDays)
 }
 
 // ChangedWithin reports whether exclusions or the pause changed less than d before now.
@@ -55,6 +61,21 @@ func (s Settings) ChangedWithin(now time.Time, d time.Duration) bool {
 // Paused reports whether events are being dropped at now.
 func (s Settings) Paused(now time.Time) bool { return now.Before(s.PausedUntil) }
 
+// goos is runtime.GOOS, a variable so tests can exercise other platforms' path rules.
+var goos = runtime.GOOS
+
+// foldCase reports whether paths compare case-insensitively: the default filesystems on macOS
+// (APFS) and Windows (NTFS) are, so /Users/me/Secret and /users/me/secret are one folder.
+func foldCase() bool { return goos == "darwin" || goos == "windows" }
+
+// samePath compares two cleaned paths with the platform's case rules.
+func samePath(a, b string) bool {
+	if foldCase() {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 // Excludes reports whether cwd is one of the excluded folders or inside one.
 func (s Settings) Excludes(cwd string) bool {
 	if cwd == "" {
@@ -62,7 +83,11 @@ func (s Settings) Excludes(cwd string) bool {
 	}
 	c := clean(cwd)
 	for _, f := range s.Excluded {
-		if c == f || strings.HasPrefix(c, f+string(filepath.Separator)) {
+		if samePath(c, f) {
+			return true
+		}
+		pre := strings.TrimSuffix(f, string(filepath.Separator)) + string(filepath.Separator)
+		if len(c) > len(pre) && samePath(c[:len(pre)], pre) {
 			return true
 		}
 	}
@@ -76,6 +101,34 @@ type Store struct {
 	mu  sync.Mutex
 	// last is the cwd of the most recent event that carried one ("" if none yet).
 	last string
+	// excludedProjects maps a project name to the excluded cwd it was last seen in. Some
+	// plugins send cwd only on some events, so a cwd-less event for such a project is treated
+	// as coming from that folder for as long as the folder stays excluded. In memory only.
+	excludedProjects map[string]string
+}
+
+// NoteExcludedProject records that project was seen working in cwd, an excluded folder.
+func (s *Store) NoteExcludedProject(project, cwd string) {
+	if project == "" || cwd == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.excludedProjects == nil {
+		s.excludedProjects = map[string]string{}
+	}
+	s.excludedProjects[project] = cwd
+}
+
+// ProjectExcluded reports whether project was seen in a folder that cfg still excludes.
+func (s *Store) ProjectExcluded(cfg Settings, project string) bool {
+	if project == "" {
+		return false
+	}
+	s.mu.Lock()
+	cwd, ok := s.excludedProjects[project]
+	s.mu.Unlock()
+	return ok && cfg.Excludes(cwd)
 }
 
 // Load returns the current settings. A missing file is not an error.
@@ -130,7 +183,7 @@ func (s *Store) Exclude(folder string) (string, error) {
 	}
 	return p, s.update(func(c *Settings) error {
 		for _, f := range c.Excluded {
-			if f == p {
+			if samePath(f, p) {
 				return nil
 			}
 		}
@@ -150,7 +203,7 @@ func (s *Store) Include(folder string) (bool, error) {
 	err = s.update(func(c *Settings) error {
 		var keep []string
 		for _, f := range c.Excluded {
-			if f == p {
+			if samePath(f, p) {
 				removed = true
 				continue
 			}
@@ -190,6 +243,9 @@ func (s *Store) SetForward(rawURL, key string) error {
 func (s *Store) SetRetention(days int) error {
 	if days < 0 {
 		return fmt.Errorf("retention must be 0 (keep forever) or a positive number of days, got %d", days)
+	}
+	if days > MaxRetentionDays {
+		return fmt.Errorf("retention can be at most %d days (use 0 to keep prompts forever), got %d", MaxRetentionDays, days)
 	}
 	return s.update(func(c *Settings) error { c.PromptRetentionDays = &days; return nil })
 }

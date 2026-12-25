@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/IzieStratt/vibetime/internal/attend"
 	"github.com/IzieStratt/vibetime/internal/driver"
@@ -122,7 +123,8 @@ func Render(events []event.Event, now time.Time, days int, loc *time.Location) s
 			recent = append(recent, e)
 		}
 	}
-	if u := attend.Total(attend.Unverified(recent, attend.Default)); u >= time.Minute {
+	// Only the part inside the report's own range counts: a prompt just before it may run on.
+	if u := attend.Total(attend.UnverifiedBetween(recent, attend.Default, start, now)); u >= time.Minute {
 		fmt.Fprintf(&b, "  Unverified (over the caps, not counted): %s\n\n", dur(u))
 	}
 	// Time a computer-use agent drove the computer (Skydive and the like). Its typing and
@@ -169,15 +171,20 @@ func pct(part, whole time.Duration) int {
 	return int((part*100 + whole/2) / whole)
 }
 
+// daysBetween counts calendar days from start's date to t's date, both read in loc. The dates
+// are compared in UTC, where every day is 24h, so a DST change in loc can't shift the count.
 func daysBetween(start, t time.Time, loc *time.Location) int {
-	s := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, loc)
-	d := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
-	return int(d.Sub(s).Hours() / 24)
+	start, t = start.In(loc), t.In(loc)
+	s := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+	d := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	return int(d.Sub(s) / (24 * time.Hour))
 }
 
+// truncate shortens s to at most n characters (runes, not bytes), ending in "…".
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	r := []rune(s)
+	return string(r[:n-1]) + "…"
 }

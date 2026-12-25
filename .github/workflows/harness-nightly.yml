@@ -6,35 +6,38 @@ on:
 jobs:
   codex:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version-file: go.mod }
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
-      - run: npm i -g @openai/codex && sudo apt-get install -y sqlite3
+      - run: npm i -g @openai/codex && sudo apt-get update && sudo apt-get install -y sqlite3
       - run: curl -fsSL https://ollama.com/install.sh | sh
-      - run: (ollama serve >/tmp/ollama.log 2>&1 &) ; until ollama list >/dev/null 2>&1; do sleep 1; done; ollama pull qwen2.5-coder:1.5b
+      - run: (ollama serve >/tmp/ollama.log 2>&1 &) ; timeout 120 bash -c 'until ollama list >/dev/null 2>&1; do sleep 1; done' || { cat /tmp/ollama.log; exit 1; }; ollama pull qwen2.5-coder:1.5b
       - run: ./e2e/codex.sh
   gemini:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version-file: go.mod }
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
-      - run: npm i -g @google/gemini-cli && sudo apt-get install -y sqlite3
+      - run: npm i -g @google/gemini-cli && sudo apt-get update && sudo apt-get install -y sqlite3
       - run: ./e2e/gemini.sh
   pi:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version-file: go.mod }
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
-      - run: npm i -g @earendil-works/pi-coding-agent && sudo apt-get install -y sqlite3
+      - run: npm i -g @earendil-works/pi-coding-agent && sudo apt-get update && sudo apt-get install -y sqlite3
       - run: curl -fsSL https://ollama.com/install.sh | sh
-      - run: (ollama serve >/tmp/ollama.log 2>&1 &) ; until ollama list >/dev/null 2>&1; do sleep 1; done; ollama pull qwen2.5-coder:1.5b
+      - run: (ollama serve >/tmp/ollama.log 2>&1 &) ; timeout 120 bash -c 'until ollama list >/dev/null 2>&1; do sleep 1; done' || { cat /tmp/ollama.log; exit 1; }; ollama pull qwen2.5-coder:1.5b
       - run: ./e2e/pi.sh

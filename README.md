@@ -24,15 +24,15 @@ vibetime login -server https://YOUR-SERVER -token vt_...   # token from YOUR-SER
 vibetime service install                                   # starts at login, no admin needed
 ```
 
-Then add the plugin for your harness:
+Then add the plugin for your harness. The paths below are relative to the `plugins/` folder, which is in this repository and in the `.tar.gz`/`.zip` release archives. The deb/rpm packages and the Nix package install only the binaries, so get `plugins/` from a checkout or a release archive:
 
 | Harness | How |
 |---|---|
-| Claude Code | `claude --plugin-dir plugins/claude-code` (or install the plugin) |
+| Claude Code | `claude --plugin-dir plugins/claude-code` (point it at a checkout or the extracted release archive; there is no marketplace listing yet) |
 | OpenCode ≥ 2 | copy `plugins/opencode/vibetime.ts` to `~/.config/opencode/plugins/` |
 | Amp | copy `plugins/amp/vibetime.ts` to `~/.config/amp/plugins/` (or `<project>/.amp/plugins/`), then `plugins: reload` — all Amp hooks (session, prompt, tool, edit, stop) |
 | pi | copy `plugins/pi/vibetime.ts` to `~/.pi/agent/extensions/` — prompt-level (prompt, edit, stop) |
-| Codex CLI | add `plugins/codex/config.toml` to `~/.codex/config.toml` |
+| Codex CLI | add the `notify` line from `plugins/codex/config.toml` to `~/.codex/config.toml`. It must be a top-level key, above the first `[table]` header, or Codex reads it as part of that table and never calls vibetime |
 | Gemini CLI | merge `plugins/gemini-cli/settings.json` into `~/.gemini/settings.json` |
 | Cursor | copy `plugins/cursor/hooks.json` to `~/.cursor/hooks.json` — prompt-level (prompt, edit, stop, model) |
 | GitHub Copilot (agent/CLI) | copy `plugins/copilot/hooks.json` to `<repo>/.github/hooks/` — prompt-level |
@@ -50,6 +50,8 @@ Submit a project for a YSWS program:
 vibetime submit -project cs2 -repo github.com/you/cs2 -from 2026-11-01T00:00:00Z
 ```
 
+`-project`, `-repo` and `-from` are required; `-to` defaults to now and must be after `-from`.
+
 Prompts stay on your machine: only their hashes and lengths are uploaded, unless you pass `-include-prompts`. `-include-prompts` warns you about any prompt in the window whose text was already removed by retention (those go up as hashes only).
 
 Prompt text is kept locally for 14 days by default, encrypted at rest with AES-GCM (the key is `prompt.key`, mode 0600, next to `events.db`). After that it is removed. The chain keeps every hash and length, so the history still verifies. Change it with:
@@ -60,13 +62,15 @@ vibetime retention 30         # keep prompt text for 30 days
 vibetime retention 0          # keep it forever
 ```
 
+The most you can set is 36500 days (about 100 years); use 0 to keep it forever.
+
 Removal runs when the agent starts and then hourly. Removed text can't be recovered. The encryption protects a copy of `events.db` on its own, but not someone who can read your whole data directory, since the key sits beside it.
 
 See your own time, offline, anytime:
 
 ```sh
 vibetime status            # today, last 7 days, attention split, per project
-vibetime status -days 30
+vibetime status -days 30   # -days must be at least 1
 ```
 
 Control what gets recorded:
@@ -156,6 +160,11 @@ vibetime-server -addr :8080 -db vibetime.db -public-url https://vibetime.example
 vibetime-server -db vibetime.db -add-reviewer fraudsquad   # prints a reviewer token
 ```
 
+- `-public-url` must be `https://` (plain `http://` only for localhost) whenever login is on; the server refuses to start otherwise.
+- Behind a reverse proxy, add `-trust-proxy` so rate limits and the live-stream cap (5 per address) see each viewer's own address. Without it, loopback and private addresses aren't capped.
+- `-webhook-secret` (or `WEBHOOK_SECRET`) signs each webhook with `X-Vibetime-Signature: t=<unix>,v1=<hex>`, an HMAC-SHA256 of `<t>.<body>`. Without a secret, webhooks go unsigned as before.
+- Stop it with Ctrl-C or SIGTERM: it finishes running requests and closes live streams before closing the database.
+
 | Path | What |
 |---|---|
 | `/u/<handle>` | public profile, live over SSE |
@@ -173,6 +182,6 @@ node --test plugins/opencode/vibetime.test.ts        # OpenCode plugin
 go build -o bin/ ./cmd/... && (cd e2e && npm ci) && node --test e2e/console.test.mjs   # browser E2E
 ```
 
-CI runs all of this on Linux, Windows, macOS arm64 and Intel. It also does a real login-service install on Windows and macOS, and checks idle detection on a real X display.
+CI runs `go vet` and `go test -race` on Linux, Windows, macOS arm64 and macOS Intel, plus a real login-service install on Windows and macOS. The plugin tests, browser E2E, load test, WakaTime-editor E2E, real-harness E2E (Gemini CLI, Codex, pi) and idle detection on a real X display run on Linux; the control-command E2E runs on Linux and macOS. A goreleaser snapshot build checks the release config on every push.
 
 License: AGPL-3.0-only

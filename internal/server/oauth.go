@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -67,6 +69,57 @@ func (s *Server) handleFrom(name string) string {
 			return c
 		}
 	}
+}
+
+// createOAuthUser inserts a first-login account. Two first logins can derive the same free
+// handle at once; the loser of the insert retries with the next suffix. If the same
+// provider account won a concurrent first login, it rotates that account's token instead.
+func (s *Server) createOAuthUser(name, sub, tokenSHA string) (string, error) {
+	var err error
+	for attempt := 0; attempt < 8; attempt++ {
+		handle := s.handleFrom(name)
+		if s.beforeOAuthInsert != nil {
+			s.beforeOAuthInsert(handle)
+		}
+		_, err = s.DB.Exec(`INSERT INTO users(handle, token_sha, created, oauth_sub) VALUES(?,?,?,?)`, handle, tokenSHA, s.Now().Unix(), sub)
+		if err == nil {
+			return handle, nil
+		}
+		var existing string
+		if s.DB.QueryRow(`SELECT handle FROM users WHERE oauth_sub = ?`, sub).Scan(&existing) == nil {
+			if _, err := s.DB.Exec(`UPDATE users SET token_sha = ? WHERE oauth_sub = ?`, tokenSHA, sub); err != nil {
+				return "", err
+			}
+			return existing, nil
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return "", err
+		}
+	}
+	return "", err
+}
+
+// CheckPublicURL validates -public-url for provider login: it must be an absolute https URL
+// (http is allowed for localhost during development), since the OAuth redirect and the
+// login page's server address are built from it.
+func CheckPublicURL(raw string) error {
+	if raw == "" {
+		return errors.New("-public-url is required when login is enabled (OAUTH_CLIENT_ID is set), e.g. -public-url https://vibetime.example")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return fmt.Errorf("-public-url %q must be an absolute URL like https://vibetime.example", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		h := u.Hostname()
+		if ip := net.ParseIP(h); h == "localhost" || (ip != nil && ip.IsLoopback()) {
+			return nil
+		}
+	}
+	return fmt.Errorf("-public-url %q must use https (http is only allowed for localhost)", raw)
 }
 
 var tokenPage = template.Must(template.New("t").Parse(`<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -150,11 +203,12 @@ func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 				name = n
 			}
 		}
-		handle = s.handleFrom(name)
-		if _, err := s.DB.Exec(`INSERT INTO users(handle, token_sha, created, oauth_sub) VALUES(?,?,?,?)`, handle, sha(apiTok), s.Now().Unix(), info.Sub); err != nil {
+		h, err := s.createOAuthUser(name, info.Sub, sha(apiTok))
+		if err != nil {
 			fail(w, 500, "could not create account")
 			return
 		}
+		handle = h
 		s.saveIdentity(info.Sub, info.Email, info.SlackID, info.Verification, info.YSWSEligible)
 	}
 	server := strings.TrimSuffix(strings.TrimSuffix(o.RedirectURL, "/auth/callback"), "/")

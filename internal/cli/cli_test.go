@@ -37,6 +37,7 @@ func TestIsLoopback(t *testing.T) {
 }
 
 func TestUsageAndVersion(t *testing.T) {
+	captureStdout(t)
 	var b bytes.Buffer
 	if Run([]string{"wat"}, nil, &b) != 2 || Run([]string{"version"}, nil, &b) != 0 {
 		t.Fatal(b.String())
@@ -150,7 +151,7 @@ func TestLoginSubmitCLI(t *testing.T) {
 			t.Errorf("%v accepted", bad)
 		}
 	}
-	if Run([]string{"submit", "-project", "p", "-from", "2026-01-01T00:00:00Z"}, nil, &b) != 1 {
+	if Run([]string{"submit", "-project", "p", "-repo", "github.com/a/p", "-from", "2026-01-01T00:00:00Z"}, nil, &b) != 1 {
 		t.Fatal("submit before login")
 	}
 	if Run([]string{"login", "-server", "http://127.0.0.1:1", "-handle", "rowan"}, nil, &b) != 1 {
@@ -159,7 +160,7 @@ func TestLoginSubmitCLI(t *testing.T) {
 	if Run([]string{"login", "-server", ts.URL, "-handle", "rowan"}, nil, &b) != 0 {
 		t.Fatal(b.String())
 	}
-	if Run([]string{"submit"}, nil, &b) != 2 || Run([]string{"submit", "-project", "p", "-from", "yesterday"}, nil, &b) != 2 {
+	if Run([]string{"submit"}, nil, &b) != 2 || Run([]string{"submit", "-project", "p", "-repo", "github.com/a/p", "-from", "yesterday"}, nil, &b) != 2 {
 		t.Fatal("submit usage")
 	}
 	// a real store with a few events, submitted for review
@@ -175,7 +176,7 @@ func TestLoginSubmitCLI(t *testing.T) {
 	if !strings.Contains(b.String(), "submission 1") || !strings.Contains(b.String(), "unanchored") {
 		t.Fatalf("expected an unanchored (never synced) submission: %s", b.String())
 	}
-	if Run([]string{"submit", "-project", "nope", "-from", now.Add(time.Hour).Format(time.RFC3339)}, nil, &b) != 1 {
+	if Run([]string{"submit", "-project", "nope", "-repo", "github.com/a/nope", "-from", now.Add(-2 * time.Hour).Format(time.RFC3339), "-to", now.Add(-90 * time.Minute).Format(time.RFC3339)}, nil, &b) != 1 {
 		t.Fatal("empty window")
 	}
 	// token login verifies against the server: a bogus token is rejected here, not later at sync.
@@ -196,7 +197,7 @@ func TestLoginSubmitCLI(t *testing.T) {
 	// bad db: a path whose directory component is a regular file, so the mkdir in store.Open fails.
 	badFile := filepath.Join(home, "afile")
 	os.WriteFile(badFile, nil, 0o600)
-	if Run([]string{"submit", "-project", "p", "-from", now.Format(time.RFC3339), "-db", filepath.Join(badFile, "x", "y.db")}, nil, &b) != 1 {
+	if Run([]string{"submit", "-project", "p", "-repo", "github.com/a/p", "-from", now.Format(time.RFC3339), "-db", filepath.Join(badFile, "x", "y.db")}, nil, &b) != 1 {
 		t.Fatal("bad db")
 	}
 }

@@ -90,29 +90,47 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": msg})
 		return
 	}
+	// Each event is checked on its own: one malformed or forbidden event is skipped and reported
+	// by index, and the rest of the batch is still recorded.
+	type rejection struct {
+		Index int    `json:"index"`
+		Error string `json:"error"`
+	}
+	rejected := []rejection{}
+	valid := evs[:0:0]
 	for i, e := range evs {
 		if err := e.Validate(); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error(), "index": i})
-			return
+			rejected = append(rejected, rejection{i, err.Error()})
+			continue
 		}
 		if e.Kind.Internal() {
-			writeJSON(w, 400, map[string]any{"error": "presence events are recorded by the agent only", "index": i})
-			return
+			rejected = append(rejected, rejection{i, "presence events are recorded by the agent only"})
+			continue
 		}
+		valid = append(valid, e)
 	}
 	cfg := s.settings()
 	if cfg.Paused(s.now()) {
-		writeJSON(w, 202, map[string]any{"accepted": 0, "stale": 0, "paused": true, "head": s.Store.Head()})
+		writeJSON(w, 202, map[string]any{"accepted": 0, "stale": 0, "paused": true, "rejected": rejected, "head": s.Store.Head()})
 		return
 	}
 	accepted, stale, excluded := 0, 0, 0
-	for _, e := range evs {
+	for _, e := range valid {
 		// Note the folder before the exclusion check: presence is gated by the most recent folder
 		// the user was in, and that includes an excluded one, so presence there is withheld.
 		if s.Control != nil {
 			s.Control.NoteCwd(e.Cwd)
 		}
 		if cfg.Excludes(e.Cwd) {
+			// Remember the project too: plugins that send cwd only on some events must not leak
+			// the rest of a session in an excluded folder.
+			if s.Control != nil {
+				s.Control.NoteExcludedProject(e.Project, e.Cwd)
+			}
+			excluded++
+			continue
+		}
+		if e.Cwd == "" && s.Control != nil && s.Control.ProjectExcluded(cfg, e.Project) {
 			excluded++
 			continue
 		}
@@ -132,7 +150,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		accepted++
 	}
-	writeJSON(w, 202, map[string]any{"accepted": accepted, "stale": stale, "excluded": excluded, "head": s.Store.Head()})
+	writeJSON(w, 202, map[string]any{"accepted": accepted, "stale": stale, "excluded": excluded, "rejected": rejected, "head": s.Store.Head()})
 }
 
 type wakaHB struct {
@@ -182,8 +200,15 @@ func (s *Server) waka(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
-		// Excluded folders are dropped before anything is stored or forwarded.
+		// Excluded folders are dropped before anything is stored or forwarded. A heartbeat with
+		// no entity is dropped when its project was last seen inside an excluded folder.
 		if h.Entity != "" && cfg.Excludes(h.Entity) {
+			if s.Control != nil {
+				s.Control.NoteExcludedProject(h.Project, h.Entity)
+			}
+			continue
+		}
+		if h.Entity == "" && s.Control != nil && s.Control.ProjectExcluded(cfg, h.Project) {
 			continue
 		}
 		hbs = append(hbs, h)

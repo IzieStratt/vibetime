@@ -3,6 +3,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/IzieStratt/vibetime/internal/api"
@@ -33,6 +35,13 @@ var Stdout io.Writer = os.Stdout
 
 const DefaultAddr = "127.0.0.1:47391"
 
+// Version is the release version, set by cmd/vibetime (from goreleaser's -X ldflag).
+var Version = "dev"
+
+// MaxRetentionDays caps "vibetime retention": larger values overflow the cutoff date
+// arithmetic and would remove all prompt text instead of keeping it longer.
+const MaxRetentionDays = 36500
+
 const usage = `vibetime - count attended (human-in-the-loop) AI coding time
 
 usage: vibetime <command> [flags]
@@ -47,7 +56,7 @@ commands:
   exclude <folder>   never record activity inside this folder (-list, -remove <folder>)
   pause [DURATION]   stop recording for 30m, 1h, 2h or tomorrow (default 30m); resume ends it early
   resume             end a pause
-  retention [DAYS]   keep prompt text for DAYS days (default 14; 0 keeps it forever)
+  retention [DAYS]   keep prompt text for DAYS days (default 14; 0 keeps it forever; max 36500)
   forward            -url URL [-key KEY] | -off   also send WakaTime heartbeats to another endpoint
   service            install | uninstall  (start vibetime at login)
   version            print the version
@@ -100,20 +109,60 @@ func RunContext(ctx context.Context, args []string, stdin io.Reader, stderr io.W
 	case "pause":
 		return pause(args[1:], stderr)
 	case "resume":
-		return resume(stderr)
+		return resume(args[1:], stderr)
 	case "retention":
 		return retention(args[1:], stderr)
 	case "forward":
 		return forward(args[1:], stderr)
 	case "version":
-		fmt.Fprintln(stderr, "vibetime 0.1.0")
+		fmt.Fprintln(Stdout, "vibetime "+Version)
 		return 0
-	case "help", "-h", "--help":
-		fmt.Fprint(stderr, usage)
+	case "help", "-h", "-help", "--help":
+		fmt.Fprint(Stdout, usage)
 		return 0
 	}
 	fmt.Fprint(stderr, usage)
 	return 2
+}
+
+// isHelp reports whether args ask for help (-h, -help, --help), for commands that take
+// positional arguments instead of flags.
+func isHelp(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "-h", "-help", "--h", "--help":
+		return true
+	}
+	return false
+}
+
+// printHelp writes a command's usage line to stdout for -h; it always succeeds.
+func printHelp(line string) int {
+	fmt.Fprintln(Stdout, line)
+	return 0
+}
+
+// parseFlags parses a subcommand's flags. -h/--help prints the usage line and flags to stdout
+// and exits 0 without running the command; any other parse error prints them to stderr and
+// exits 2. ok is false whenever the command must return code instead of running.
+func parseFlags(fs *flag.FlagSet, args []string, stderr io.Writer, line string) (code int, ok bool) {
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	err := fs.Parse(args)
+	if err == nil {
+		return 0, true
+	}
+	w, code := stderr, 2
+	if errors.Is(err, flag.ErrHelp) {
+		w, code = Stdout, 0
+	}
+	fmt.Fprintln(w, line)
+	fs.SetOutput(w)
+	fs.PrintDefaults()
+	fs.SetOutput(stderr)
+	return code, false
 }
 
 func IsLoopback(addr string) bool {
@@ -133,8 +182,8 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", DefaultAddr, "loopback listen address")
 	db := fs.String("db", filepath.Join(dataDir(), "events.db"), "SQLite path")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseFlags(fs, args, stderr, "usage: vibetime serve [-addr 127.0.0.1:PORT] [-db PATH]"); !ok {
+		return code
 	}
 	if !IsLoopback(*addr) {
 		fmt.Fprintf(stderr, "refusing non-loopback address %q\n", *addr)
@@ -186,14 +235,30 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 			}
 		}}
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go dw.Run(ctx)
-	go fw.Run(ctx)
-	go w.Run(ctx)
-	go scrubLoop(ctx, s, ctl, stderr)
+	// On return: stop the background loops and give them a moment to finish their current
+	// write before the deferred s.Close runs (defers run last-in, first-out).
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			fmt.Fprintln(stderr, "shutdown: background work still running; closing anyway")
+		}
+	}()
+	bg := func(f func()) {
+		wg.Add(1)
+		go func() { defer wg.Done(); f() }()
+	}
+	bg(func() { dw.Run(ctx) })
+	bg(func() { fw.Run(ctx) })
+	bg(func() { w.Run(ctx) })
+	bg(func() { scrubLoop(ctx, s, ctl, stderr) })
 	if cfg, err := syncer.LoadConfig(dataDir()); err == nil && cfg.Server != "" {
 		sy := &syncer.Syncer{Store: s, Cfg: cfg, Now: time.Now}
-		go sy.Run(time.Minute, ctx.Done(), func(err error) { fmt.Fprintln(stderr, "sync:", err) })
+		bg(func() { sy.Run(time.Minute, ctx.Done(), func(err error) { fmt.Fprintln(stderr, "sync:", err) }) })
 		fmt.Fprintf(stderr, "syncing to %s as device %s\n", cfg.Server, cfg.Device)
 	}
 	srv := &http.Server{Addr: *addr, Handler: (&api.Server{Store: s, Now: time.Now, Control: ctl}).Handler(), ReadHeaderTimeout: 5 * time.Second}
@@ -205,9 +270,12 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	case <-ctx.Done():
+		fmt.Fprintln(stderr, "vibetime shutting down")
 		sc, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()
-		srv.Shutdown(sc)
+		if err := srv.Shutdown(sc); err != nil {
+			fmt.Fprintln(stderr, "shutdown:", err)
+		}
 		return 0
 	}
 }
@@ -264,6 +332,9 @@ func scrubLoop(ctx context.Context, s *store.Store, ctl *control.Store, stderr i
 // hook reads a harness payload (stdin, or the last argument for Codex notify) and forwards
 // it. It always returns 0 so it can never break the harness.
 func hook(args []string, stdin io.Reader, stderr io.Writer) int {
+	if isHelp(args) {
+		return printHelp("usage: vibetime hook <harness> [payload]  (payload is read from stdin when omitted)")
+	}
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "vibetime hook: harness name required")
 		return 0
@@ -295,8 +366,12 @@ func login(args []string, stderr io.Writer) int {
 	srv := fs.String("server", "", "server URL")
 	handle := fs.String("handle", "", "new account handle (open-signup servers)")
 	token := fs.String("token", "", "existing API token (from the website)")
-	if err := fs.Parse(args); err != nil || *srv == "" || (*handle == "") == (*token == "") {
-		fmt.Fprintln(stderr, "usage: vibetime login -server URL (-handle NAME | -token TOKEN)")
+	const line = "usage: vibetime login -server URL (-handle NAME | -token TOKEN)"
+	if code, ok := parseFlags(fs, args, stderr, line); !ok {
+		return code
+	}
+	if *srv == "" || (*handle == "") == (*token == "") || fs.NArg() != 0 {
+		fmt.Fprintln(stderr, line)
 		return 2
 	}
 	var cfg syncer.Config
@@ -336,8 +411,21 @@ func submit(args []string, stderr io.Writer) int {
 	to := fs.String("to", "", "end (RFC3339, default now)")
 	prompts := fs.Bool("include-prompts", false, "upload this project's prompt text (otherwise only hashes and lengths)")
 	db := fs.String("db", filepath.Join(dataDir(), "events.db"), "SQLite path")
-	if err := fs.Parse(args); err != nil || *project == "" || *from == "" {
-		fmt.Fprintln(stderr, "usage: vibetime submit -project NAME -repo REPO -from RFC3339 [-to RFC3339] [-include-prompts]")
+	const line = "usage: vibetime submit -project NAME -repo REPO -from RFC3339 [-to RFC3339] [-include-prompts]"
+	if code, ok := parseFlags(fs, args, stderr, line); !ok {
+		return code
+	}
+	if *project == "" || *repo == "" || *from == "" || fs.NArg() != 0 {
+		var missing []string
+		for _, f := range []struct{ name, v string }{{"-project", *project}, {"-repo", *repo}, {"-from", *from}} {
+			if f.v == "" {
+				missing = append(missing, f.name)
+			}
+		}
+		if len(missing) > 0 {
+			fmt.Fprintf(stderr, "submit: missing %s\n", strings.Join(missing, ", "))
+		}
+		fmt.Fprintln(stderr, line)
 		return 2
 	}
 	f, err1 := time.Parse(time.RFC3339, *from)
@@ -348,6 +436,10 @@ func submit(args []string, stderr io.Writer) int {
 	}
 	if err1 != nil || err2 != nil {
 		fmt.Fprintln(stderr, "submit: times must be RFC3339, e.g. 2026-11-18T15:00:00Z")
+		return 2
+	}
+	if !f.Before(t) {
+		fmt.Fprintf(stderr, "submit: -from (%s) must be before -to (%s)\n", f.Format(time.RFC3339), t.Format(time.RFC3339))
 		return 2
 	}
 	cfg, err := syncer.LoadConfig(dataDir())
@@ -399,6 +491,10 @@ func lostPrompts(evs []event.Event, project string) int {
 var svcInstall, svcUninstall = service.Install, service.Uninstall
 
 func svc(args []string, stderr io.Writer) int {
+	const line = "usage: vibetime service install|uninstall"
+	if isHelp(args) {
+		return printHelp(line)
+	}
 	var err error
 	switch {
 	case len(args) == 1 && args[0] == "install":
@@ -406,7 +502,7 @@ func svc(args []string, stderr io.Writer) int {
 	case len(args) == 1 && args[0] == "uninstall":
 		err = svcUninstall()
 	default:
-		fmt.Fprintln(stderr, "usage: vibetime service install|uninstall")
+		fmt.Fprintln(stderr, line)
 		return 2
 	}
 	if err != nil {
@@ -427,8 +523,12 @@ func importHackatime(args []string, stderr io.Writer) int {
 	key := fs.String("key", os.Getenv("HACKATIME_API_KEY"), "Hackatime API key (or HACKATIME_API_KEY)")
 	since := fs.String("since", "2024-01-01", "first day to import (YYYY-MM-DD)")
 	base := fs.String("hackatime-url", syncer.HackatimeURL, "Hackatime API base")
-	if err := fs.Parse(args); err != nil || *key == "" {
-		fmt.Fprintln(stderr, "usage: vibetime import-hackatime -key KEY [-since 2024-01-01]")
+	const line = "usage: vibetime import-hackatime -key KEY [-since 2024-01-01]"
+	if code, ok := parseFlags(fs, args, stderr, line); !ok {
+		return code
+	}
+	if *key == "" || fs.NArg() != 0 {
+		fmt.Fprintln(stderr, line)
 		return 2
 	}
 	from, err := time.Parse("2006-01-02", *since)
@@ -453,9 +553,18 @@ func importHackatime(args []string, stderr io.Writer) int {
 func status(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	days := fs.Int("days", 7, "number of days to summarize")
+	days := fs.Int("days", 7, "number of days to summarize (at least 1)")
 	db := fs.String("db", filepath.Join(dataDir(), "events.db"), "SQLite path")
-	if err := fs.Parse(args); err != nil {
+	const line = "usage: vibetime status [-days N]"
+	if code, ok := parseFlags(fs, args, stderr, line); !ok {
+		return code
+	}
+	if *days < 1 {
+		fmt.Fprintf(stderr, "status: -days must be at least 1, got %d\n", *days)
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, line)
 		return 2
 	}
 	s, err := store.Open(*db)
@@ -488,8 +597,8 @@ func exclude(args []string, stderr io.Writer) int {
 	list := fs.Bool("list", false, "list excluded folders")
 	remove := fs.String("remove", "", "stop excluding this folder")
 	ctl := &control.Store{Dir: dataDir()}
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseFlags(fs, args, stderr, "usage: vibetime exclude <folder> | -list | -remove <folder>"); !ok {
+		return code
 	}
 	if *list {
 		cfg, err := ctl.Load()
@@ -529,6 +638,10 @@ func exclude(args []string, stderr io.Writer) int {
 }
 
 func retention(args []string, stderr io.Writer) int {
+	const line = "usage: vibetime retention [DAYS]  (0 keeps prompt text forever; at most 36500)"
+	if isHelp(args) {
+		return printHelp(line)
+	}
 	ctl := &control.Store{Dir: dataDir()}
 	if len(args) == 0 {
 		cfg, err := ctl.Load()
@@ -545,38 +658,57 @@ func retention(args []string, stderr io.Writer) int {
 	}
 	days, err := strconv.Atoi(args[0])
 	if len(args) != 1 || err != nil || days < 0 {
-		fmt.Fprintln(stderr, "usage: vibetime retention [DAYS]  (0 keeps prompt text forever)")
+		fmt.Fprintln(stderr, line)
 		return 2
 	}
+	if days > MaxRetentionDays {
+		fmt.Fprintf(stderr, "retention: %d days is too many; use at most %d, or 0 to keep prompt text forever\n", days, MaxRetentionDays)
+		return 2
+	}
+	// The value is validated above, so a failure here is reading or writing control.json.
 	if err := ctl.SetRetention(days); err != nil {
 		fmt.Fprintln(stderr, "retention:", err)
-		return 2
+		return 1
 	}
 	fmt.Fprintln(stderr, "saved; the running agent applies it within the hour. Removed text cannot be restored")
 	return 0
 }
 
 func pause(args []string, stderr io.Writer) int {
+	const line = "usage: vibetime pause [30m|1h|2h|tomorrow]"
+	if isHelp(args) {
+		return printHelp(line)
+	}
 	arg := "30m"
 	if len(args) == 1 {
 		arg = args[0]
 	} else if len(args) > 1 {
-		fmt.Fprintln(stderr, "usage: vibetime pause [30m|1h|2h|tomorrow]")
+		fmt.Fprintln(stderr, line)
 		return 2
 	}
 	until, err := control.ParsePause(arg, time.Now())
-	if err == nil {
-		err = (&control.Store{Dir: dataDir()}).Pause(until)
-	}
 	if err != nil {
-		fmt.Fprintln(stderr, "pause:", err)
+		// control's message may already start with "pause:"; print the prefix exactly once.
+		fmt.Fprintln(stderr, "pause: "+strings.TrimPrefix(err.Error(), "pause: "))
 		return 2
+	}
+	if err := (&control.Store{Dir: dataDir()}).Pause(until); err != nil {
+		fmt.Fprintln(stderr, "pause:", err)
+		return 1
 	}
 	fmt.Fprintf(stderr, "paused until %s; vibetime resume ends it early\n", until.Local().Format("Mon 15:04"))
 	return 0
 }
 
-func resume(stderr io.Writer) int {
+func resume(args []string, stderr io.Writer) int {
+	const line = "usage: vibetime resume  (ends a pause early)"
+	if isHelp(args) {
+		return printHelp(line)
+	}
+	if len(args) != 0 {
+		fmt.Fprintln(stderr, line)
+		return 2
+	}
 	if err := (&control.Store{Dir: dataDir()}).Resume(); err != nil {
 		fmt.Fprintln(stderr, "resume:", err)
 		return 1
@@ -591,8 +723,8 @@ func forward(args []string, stderr io.Writer) int {
 	url := fs.String("url", "", "endpoint to receive a copy of each WakaTime heartbeat (e.g. your Hackatime API)")
 	key := fs.String("key", "", "API key sent as HTTP Basic auth (WakaTime style)")
 	off := fs.Bool("off", false, "stop forwarding")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseFlags(fs, args, stderr, "usage: vibetime forward -url URL [-key KEY] | -off"); !ok {
+		return code
 	}
 	ctl := &control.Store{Dir: dataDir()}
 	var err error

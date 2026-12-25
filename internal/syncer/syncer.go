@@ -64,7 +64,10 @@ func (s *Syncer) client() *http.Client {
 
 func (s *Syncer) post(path string, body, out any) error {
 	b, _ := json.Marshal(body)
-	req, _ := http.NewRequest("POST", s.Cfg.Server+path, bytes.NewReader(b))
+	req, err := http.NewRequest("POST", s.Cfg.Server+path, bytes.NewReader(b))
+	if err != nil {
+		return fmt.Errorf("bad server URL %q: %w", s.Cfg.Server, err)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.Cfg.Token)
 	r, err := s.client().Do(req)
@@ -183,7 +186,10 @@ func Verify(serverURL, token string, httpc *http.Client) (string, error) {
 	if httpc == nil {
 		httpc = &http.Client{Timeout: 20 * time.Second}
 	}
-	req, _ := http.NewRequest("POST", serverURL+"/api/v1/me", bytes.NewReader([]byte("{}")))
+	req, err := http.NewRequest("POST", serverURL+"/api/v1/me", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return "", fmt.Errorf("bad server URL %q: %w", serverURL, err)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	r, err := httpc.Do(req)

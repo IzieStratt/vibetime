@@ -45,5 +45,18 @@ test("ignored and malformed", () => {
 test("prompt carries cwd when known so the agent can score relevance", () => {
   const p = toEvent({ type: "session.inbox.enqueued", data: { item: { type: "user", payload: { text: "fix it" } } } }, "game", now, "/w/game");
   assert.equal(p?.cwd, "/w/game");
-  assert.equal(toEvent({ type: "session.created" }, "game", now, "/w/game")?.cwd, undefined);
+});
+
+// The agent drops events from excluded folders by cwd, so every event must carry it, not just
+// prompts; otherwise session/tool/stop events from an excluded folder were stored.
+test("every event carries cwd when known", () => {
+  for (const e of [
+    { type: "session.created" },
+    { type: "session.tool.called", data: { input: { content: "a\nb" } } },
+    { type: "session.tool.called", data: { input: { command: "ls" } } },
+    { type: "session.execution.succeeded" },
+  ]) {
+    assert.equal(toEvent(e, "game", now, "/w/game")?.cwd, "/w/game", e.type);
+  }
+  assert.equal("cwd" in (toEvent({ type: "session.created" }, "game", now) ?? {}), false);
 });

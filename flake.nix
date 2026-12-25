@@ -12,7 +12,7 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        vibetime = pkgs.buildGoModule {
+        vibetime = pkgs.buildGoModule rec {
           pname = "vibetime";
           version = "0.1.0";
           src = self;
@@ -25,12 +25,12 @@
           # both the local agent and the server; pure Go SQLite, so no cgo.
           subPackages = [ "cmd/vibetime" "cmd/vibetime-server" ];
           env.CGO_ENABLED = 0;
-          ldflags = [ "-s" "-w" ];
+          ldflags = [ "-s" "-w" "-X main.version=${version}" ];
 
           meta = {
             description = "Passive, privacy-friendly attended-time tracking for building with AI";
             homepage = "https://github.com/IzieStratt/vibetime";
-            license = pkgs.lib.licenses.agpl3Plus;
+            license = pkgs.lib.licenses.agpl3Only;
             mainProgram = "vibetime";
           };
         };

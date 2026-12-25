@@ -35,14 +35,15 @@ export function editCounts(tool: string, input: any) {
 // toEvent maps one Amp hook to a vibetime event (or null to ignore). Pure/testable.
 // channel: "session.start" | "agent.start" | "tool.call" | "tool.result" | "agent.end" | "changes.prompt"
 export function toEvent(channel: string, event: any, dir: string, now = new Date()) {
-  const base = { time: now.toISOString(), project: projectOf(dir), harness: "amp" as const };
+  // cwd rides on every event so the agent can drop events from excluded folders (it is never stored).
+  const base = { time: now.toISOString(), project: projectOf(dir), harness: "amp" as const, cwd: dir };
   switch (channel) {
     case "session.start":
       return { ...base, kind: "session_start" };
     case "agent.start": {
       // Fired for every user prompt (typed, or a Ship / Push-to-Branch click that the client assembled).
       if (typeof event?.message !== "string" || event.message === "") return null;
-      return { ...base, kind: "prompt", prompt_text: event.message, cwd: dir };
+      return { ...base, kind: "prompt", prompt_text: event.message };
     }
     case "tool.call":
       return null; // the agent is about to run a tool; tool.result is the completed signal
@@ -66,12 +67,14 @@ export function toEvent(channel: string, event: any, dir: string, now = new Date
   return null;
 }
 
-async function send(ev: unknown) {
+// send is fire-and-forget: Amp awaits hook handlers, so awaiting the POST would stall the turn
+// whenever the agent is slow or down.
+function send(ev: unknown) {
   try {
-    await fetch(`${URL}/v1/events`, {
+    void fetch(`${URL}/v1/events`, {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify([ev]), signal: AbortSignal.timeout(500),
-    });
+    }).catch(() => {});
   } catch {}
 }
 
@@ -83,7 +86,7 @@ export default function (amp: any) {
   const observe = (channel: string) => async (event: any, ctx: any) => {
     try {
       const e = toEvent(channel, event, dirOf(ctx));
-      if (e) await send(e);
+      if (e) send(e);
     } catch {}
   };
   amp.on("session.start", observe("session.start"));

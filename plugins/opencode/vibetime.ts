@@ -13,7 +13,9 @@ export type VTEvent = {
   lines_added?: number;
   lines_removed?: number;
   prompt_text?: string;
-  cwd?: string; // lets the agent score prompt relevance; the agent drops it before storing
+  // Sent on every event: the agent scores prompt relevance from it and drops events from
+  // excluded folders, then discards it before storing.
+  cwd?: string;
 };
 
 const lines = (s: unknown) => (typeof s === "string" && s !== "" ? s.split("\n").length : 0);
@@ -24,14 +26,14 @@ export function projectOf(dir: string) {
 
 // toEvent maps one OpenCode bus event to a vibetime event (or null to ignore).
 export function toEvent(e: any, project: string, now = new Date(), cwd?: string): VTEvent | null {
-  const base = { time: now.toISOString(), project, harness: "opencode" as const };
+  const base = { time: now.toISOString(), project, harness: "opencode" as const, ...(cwd ? { cwd } : {}) };
   const d = e?.data ?? {};
   switch (e?.type) {
     case "session.created":
       return { ...base, kind: "session_start" };
     case "session.inbox.enqueued":
       if (d.item?.type !== "user") return null;
-      return { ...base, kind: "prompt", prompt_text: d.item?.payload?.text, ...(cwd ? { cwd } : {}) };
+      return { ...base, kind: "prompt", prompt_text: d.item?.payload?.text };
     case "session.tool.called": {
       const i = d.input ?? {};
       const added = lines(i.content) + lines(i.newString) + lines(i.new_string);
@@ -46,14 +48,15 @@ export function toEvent(e: any, project: string, now = new Date(), cwd?: string)
   return null;
 }
 
-async function send(url: string, ev: VTEvent) {
+// send is fire-and-forget: it never delays the event loop the plugin shares with OpenCode.
+function send(url: string, ev: VTEvent) {
   try {
-    await fetch(`${url}/v1/events`, {
+    void fetch(`${url}/v1/events`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify([ev]),
       signal: AbortSignal.timeout(500),
-    });
+    }).catch(() => {});
   } catch {}
 }
 
@@ -68,7 +71,7 @@ export default {
       try {
         for await (const e of stream) {
           const ev = toEvent(e, project, new Date(), dir);
-          if (ev) void send(url, ev);
+          if (ev) send(url, ev);
         }
       } catch {}
     })();

@@ -85,7 +85,25 @@ func spans(events []event.Event, cfg Config, emit func(project string, from, to 
 // It is reported next to attended time and never counts toward it.
 func Unverified(events []event.Event, cfg Config) map[string]time.Duration {
 	out := map[string]time.Duration{}
-	modeSpans(events, cfg, func(string, time.Time, time.Time, Mode) {}, func(p string, d time.Duration) { out[p] += d })
+	modeSpans(events, cfg, func(string, time.Time, time.Time, Mode) {}, func(p string, from, to time.Time) { out[p] += to.Sub(from) })
+	return out
+}
+
+// UnverifiedBetween is Unverified clipped to [from, to]: only the part of each capped-out
+// interval inside that range counts, so excess from a prompt before from is not reported.
+func UnverifiedBetween(events []event.Event, cfg Config, from, to time.Time) map[string]time.Duration {
+	out := map[string]time.Duration{}
+	modeSpans(events, cfg, func(string, time.Time, time.Time, Mode) {}, func(p string, a, b time.Time) {
+		if a.Before(from) {
+			a = from
+		}
+		if b.After(to) {
+			b = to
+		}
+		if b.After(a) {
+			out[p] += b.Sub(a)
+		}
+	})
 	return out
 }
 
@@ -102,7 +120,10 @@ func loopPrompts(tl, tests []event.Event) map[int]bool {
 		var fail time.Time
 		for j := i - 1; j >= 0; j-- {
 			t := tests[j]
-			if t.Project != pass.Project || t.CmdHash != pass.CmdHash || pass.Time.Sub(t.Time) > LoopWindow {
+			if pass.Time.Sub(t.Time) > LoopWindow {
+				break // tests are time-sorted: every earlier run is outside the window too
+			}
+			if t.Project != pass.Project || t.CmdHash != pass.CmdHash {
 				continue
 			}
 			if t.Pass != nil && *t.Pass {
@@ -113,9 +134,10 @@ func loopPrompts(tl, tests []event.Event) map[int]bool {
 		if fail.IsZero() {
 			continue
 		}
-		for k := len(tl) - 1; k >= 0; k-- {
+		// latest prompt strictly before the pass and strictly after the fail
+		for k := sort.Search(len(tl), func(k int) bool { return !tl[k].Time.Before(pass.Time) }) - 1; k >= 0 && tl[k].Time.After(fail); k-- {
 			c := tl[k]
-			if c.Kind == event.Prompt && c.Project == pass.Project && c.Time.After(fail) && c.Time.Before(pass.Time) {
+			if c.Kind == event.Prompt && c.Project == pass.Project {
 				out[k] = true
 				break
 			}
@@ -125,22 +147,34 @@ func loopPrompts(tl, tests []event.Event) map[int]bool {
 }
 
 // modeSpans is spans with the kind of attention each interval represents. emitU, if set,
-// receives capped-out time per project.
-func modeSpans(events []event.Event, cfg Config, emitM func(project string, from, to time.Time, m Mode), emitU func(project string, d time.Duration)) {
+// receives capped-out intervals per project.
+func modeSpans(events []event.Event, cfg Config, emitM func(project string, from, to time.Time, m Mode), emitU func(project string, from, to time.Time)) {
+	var credited time.Time // end of the latest interval emitted: nothing is ever credited twice
+	// part emits [from, to) minus anything already credited.
+	part := func(p string, from, to time.Time, m Mode) {
+		if from.Before(credited) {
+			from = credited
+		}
+		if !to.After(from) {
+			return
+		}
+		credited = to
+		emitM(p, from, to, m)
+	}
 	// prompt spans: the first Timeout is steering (reading output, deciding), the rest is
 	// watching the agent; spans started by editor activity or hand edits are hands-on.
 	emit := func(p string, from, to time.Time, k event.Kind) {
 		if k != event.Prompt {
-			emitM(p, from, to, HandsOn)
+			part(p, from, to, HandsOn)
 			return
 		}
 		split := from.Add(cfg.Timeout)
 		if !split.Before(to) {
-			emitM(p, from, to, Steering)
+			part(p, from, to, Steering)
 			return
 		}
-		emitM(p, from, split, Steering)
-		emitM(p, split, to, Watching)
+		part(p, from, split, Steering)
+		part(p, split, to, Watching)
 	}
 	var tl, stops, actives, tests []event.Event
 	driven := drivenFunc(events)
@@ -167,14 +201,6 @@ func modeSpans(events []event.Event, cfg Config, emitM func(project string, from
 	byTime(actives)
 	byTime(tests)
 	loops := loopPrompts(tl, tests)
-	var credited time.Time // end of the latest interval emitted, so think credit never double counts
-	emitC := emit
-	emit = func(p string, from, to time.Time, k event.Kind) {
-		if to.After(credited) {
-			credited = to
-		}
-		emitC(p, from, to, k)
-	}
 
 	// firstStopAfter: the first time the agent said it finished, for project, in (after, before].
 	firstStopAfter := func(after, before time.Time, project string) time.Time {
@@ -194,20 +220,34 @@ func modeSpans(events []event.Event, cfg Config, emitM func(project string, from
 		}
 		return n
 	}
-	hasActive := func(after, before time.Time) bool {
-		j := sort.Search(len(actives), func(k int) bool { return actives[k].Time.After(after) })
+	// hasActive: any OS presence in [from, before].
+	hasActive := func(from, before time.Time) bool {
+		j := sort.Search(len(actives), func(k int) bool { return !actives[k].Time.Before(from) })
 		return j < len(actives) && !actives[j].Time.After(before)
 	}
+	// lastActive: the latest OS presence in (after, before], or zero.
+	lastActive := func(after, before time.Time) time.Time {
+		j := sort.Search(len(actives), func(k int) bool { return actives[k].Time.After(before) }) - 1
+		if j >= 0 && actives[j].Time.After(after) {
+			return actives[j].Time
+		}
+		return time.Time{}
+	}
 
-	var lowTimes []time.Time
+	lowTimes := map[string][]time.Time{} // recent low-effort prompts, per project
 	for i := 0; i < len(tl); i++ {
 		cur := tl[i]
 		if cur.Kind == event.Idle {
 			continue
 		}
+		// next: the first human event strictly after this one (events at the same instant
+		// don't end the gap, or duplicates would let each other run to the full window).
 		var next time.Time
-		if i+1 < len(tl) {
-			next = tl[i+1].Time
+		for j := i + 1; j < len(tl); j++ {
+			if tl[j].Time.After(cur.Time) {
+				next = tl[j].Time
+				break
+			}
 		}
 		if cur.Kind != event.Prompt {
 			// hands-on (editor activity, hand edits): credit the gap to the next human event,
@@ -243,18 +283,22 @@ func modeSpans(events []event.Event, cfg Config, emitM func(project string, from
 			}
 		}
 		if cur.LowEffort() {
-			for len(lowTimes) > 0 && cur.Time.Sub(lowTimes[0]) > LowEffortWindow {
-				lowTimes = lowTimes[1:]
+			lt := lowTimes[cur.Project]
+			for len(lt) > 0 && cur.Time.Sub(lt[0]) > LowEffortWindow {
+				lt = lt[1:]
 			}
-			if len(lowTimes) > 0 && cfg.LowEffortCap > 0 {
+			if len(lt) > 0 && cfg.LowEffortCap > 0 {
 				limit = cfg.LowEffortCap
 			}
-			lowTimes = append(lowTimes, cur.Time)
+			lowTimes[cur.Project] = append(lt, cur.Time)
 		}
 		window := cur.Time.Add(limit)
 		within := func(t time.Time) bool { return !t.IsZero() && t.After(cur.Time) && !t.After(window) }
 		stop := firstStopAfter(cur.Time, window, cur.Project)
-		if !(within(next) || within(stop) || hasActive(cur.Time, window)) {
+		// Presence in the prompt's own minute proves nothing: the Enter that sent it is input
+		// too. Only presence from a minute later on shows that you stayed.
+		stayed := cur.Time.Add(time.Minute)
+		if !(within(next) || within(stop) || hasActive(stayed, window)) {
 			continue // prompted and left
 		}
 		end := window
@@ -268,6 +312,8 @@ func modeSpans(events []event.Event, cfg Config, emitM func(project string, from
 			emit(cur.Project, cur.Time, end, cur.Kind)
 		}
 		// Excess: the agent was still working and you stayed, but the cap ended the credit.
+		// It runs only as far as the last presence (plus its minute) before the next event,
+		// the agent's Stop or RawCap: past that nobody is shown to have stayed.
 		if emitU != nil && !within(next) && !within(stop) {
 			raw := cur.Time.Add(cfg.RawCap)
 			if !next.IsZero() && next.Before(raw) {
@@ -276,8 +322,13 @@ func modeSpans(events []event.Event, cfg Config, emitM func(project string, from
 			if s := firstStopAfter(window, raw, cur.Project); !s.IsZero() && s.Before(raw) {
 				raw = s
 			}
-			if raw.After(end) {
-				emitU(cur.Project, raw.Sub(end))
+			if a := lastActive(window, raw); !a.IsZero() {
+				if a = a.Add(time.Minute); a.Before(raw) {
+					raw = a
+				}
+				if raw.After(end) {
+					emitU(cur.Project, end, raw)
+				}
 			}
 		}
 	}
