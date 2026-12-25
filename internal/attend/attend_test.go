@@ -477,14 +477,28 @@ func manyLoops(n int) (tl, tests []event.Event) {
 }
 
 func TestLoopPromptsScales(t *testing.T) {
-	tl, tests := manyLoops(20000)
-	start := time.Now()
-	got := loopPrompts(tl, tests)
-	if len(got) != 20000 {
-		t.Fatalf("marked %d loops, want 20000", len(got))
+	// Compare growth rather than wall-clock time, so slow CI runners (or -race) don't matter:
+	// 4x the loops should take about 4x as long, while the old quadratic matcher took about 16x.
+	best := func(n int) time.Duration {
+		tl, tests := manyLoops(n)
+		var min time.Duration
+		for range 3 {
+			start := time.Now()
+			if got := loopPrompts(tl, tests); len(got) != n {
+				t.Fatalf("marked %d loops, want %d", len(got), n)
+			}
+			if el := time.Since(start); min == 0 || el < min {
+				min = el
+			}
+		}
+		return min
 	}
-	if el := time.Since(start); el > time.Second { // ~4ms here (~0.2s with -race); the quadratic version took over 2s
-		t.Fatalf("loopPrompts took %v for 20k loops", el)
+	small, large := best(4000), best(16000)
+	if small < time.Millisecond {
+		small = time.Millisecond // too fast to measure: compare against a floor
+	}
+	if ratio := float64(large) / float64(small); ratio > 9 {
+		t.Fatalf("4x the loops took %.1fx as long (%v vs %v): matching isn't linear", ratio, large, small)
 	}
 }
 
