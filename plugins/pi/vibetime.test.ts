@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { toEvent, projectOf, editLines } from "./vibetime.ts";
+import plugin, { toEvent, projectOf, editLines } from "./vibetime.ts";
 
 const now = new Date("2026-11-20T09:00:00Z");
 const ev = (channel: string, event: unknown = {}) => toEvent(channel, event, "/home/kid/cs2", now);
@@ -45,4 +45,29 @@ test("edit replacements[] array", () => {
 test("ignored channels", () => {
   assert.equal(ev("turn_start"), null);
   assert.equal(ev("message_update"), null);
+});
+
+test("every event carries cwd so excluded folders are dropped", () => {
+  for (const [ch, e] of [["session_start", {}], ["tool_call", { toolName: "edit", input: {} }], ["tool_call", { toolName: "bash" }], ["agent_end", {}]] as const) {
+    assert.equal(ev(ch, e)?.cwd, "/home/kid/cs2", ch);
+  }
+});
+
+test("hooks never wait for the agent", async () => {
+  const handlers: Record<string, (...a: any[]) => any> = {};
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = ((() => { calls++; return new Promise(() => {}); }) as any); // agent hangs forever
+  try {
+    plugin({ on: (name: string, h: any) => { handlers[name] = h; } } as any);
+    const slow = Symbol("slow");
+    const timeout = new Promise((r) => setTimeout(() => r(slow), 200));
+    assert.deepEqual(await Promise.race([handlers["input"]({ source: "interactive", text: "hi" }, {}), timeout]), { action: "continue" });
+    for (const [name, e] of [["tool_call", { toolName: "bash" }], ["agent_end", {}], ["session_start", {}]] as const) {
+      assert.notEqual(await Promise.race([handlers[name](e, {}), timeout]), slow, name);
+    }
+    assert.equal(calls, 4);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

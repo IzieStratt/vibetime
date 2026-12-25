@@ -14,7 +14,7 @@ import (
 )
 
 func ev(p string) event.Event {
-	return event.Event{Time: time.Unix(100, 0).UTC(), Kind: event.Prompt, Project: p}
+	return event.Event{Time: time.Now().UTC(), Kind: event.Prompt, Project: p}
 }
 
 func TestSpoolThenFlush(t *testing.T) {
@@ -36,7 +36,7 @@ func TestSpoolThenFlush(t *testing.T) {
 
 	c.Send([]event.Event{ev("a")})
 	c.Send([]event.Event{ev("b")})
-	if len(c.readSpool()) != 2 {
+	if sp, _ := c.readSpool(); len(sp) != 2 {
 		t.Fatal("expected 2 spooled")
 	}
 	up.Store(true)
@@ -80,9 +80,11 @@ func TestEmptyNoop(t *testing.T) {
 
 func TestCorruptSpoolLinesSkipped(t *testing.T) {
 	spool := filepath.Join(t.TempDir(), "s")
-	os.WriteFile(spool, []byte("garbage\n{\"time\":\"1970-01-01T00:01:40Z\",\"kind\":\"prompt\",\"project\":\"a\"}\n"), 0o600)
-	if n := len(New("", spool).readSpool()); n != 1 {
-		t.Fatalf("got %d", n)
+	ts := time.Now().UTC().Format(time.RFC3339)
+	os.WriteFile(spool, []byte("garbage\n{\"time\":\""+ts+"\",\"kind\":\"prompt\",\"project\":\"a\"}\n"), 0o600)
+	got, dirty := New("", spool).readSpool()
+	if len(got) != 1 || !dirty {
+		t.Fatalf("got %d dirty=%v", len(got), dirty)
 	}
 }
 

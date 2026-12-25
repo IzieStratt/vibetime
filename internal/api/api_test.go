@@ -69,9 +69,23 @@ func TestEventsToSummary(t *testing.T) {
 
 func TestEventsRejectsBad(t *testing.T) {
 	ts := srv(t)
-	for _, body := range []string{`not json`, `[{"kind":"prompt"}]`, `[{"time":"2026-01-01T00:00:00Z","kind":"nope","project":"p"}]`} {
-		if r := post(t, ts.URL+"/v1/events", body); r.StatusCode != 400 {
-			t.Errorf("%s: status %d", body, r.StatusCode)
+	if r := post(t, ts.URL+"/v1/events", `not json`); r.StatusCode != 400 {
+		t.Errorf("unparsable body: status %d", r.StatusCode)
+	}
+	// Invalid events in a parsable batch are skipped one by one and reported by index.
+	for _, body := range []string{`[{"kind":"prompt"}]`, `[{"time":"2026-01-01T00:00:00Z","kind":"nope","project":"p"}]`} {
+		r := post(t, ts.URL+"/v1/events", body)
+		var m struct {
+			Accepted int
+			Rejected []struct {
+				Index int
+				Error string
+			}
+		}
+		json.NewDecoder(r.Body).Decode(&m)
+		r.Body.Close()
+		if r.StatusCode != 202 || m.Accepted != 0 || len(m.Rejected) != 1 || m.Rejected[0].Index != 0 || m.Rejected[0].Error == "" {
+			t.Errorf("%s: status %d %+v", body, r.StatusCode, m)
 		}
 	}
 }

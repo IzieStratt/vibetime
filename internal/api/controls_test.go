@@ -279,3 +279,40 @@ func TestExcludedHeartbeatsAreNeitherStoredNorForwarded(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+// OpenCode, Amp and pi used to send cwd only on prompts, so the session's other events from an
+// excluded folder were stored. The agent remembers the project and drops its cwd-less events.
+func TestCwdLessEventsOfAnExcludedProjectAreDropped(t *testing.T) {
+	ts, s, ctl := controlled(t)
+	secret := t.TempDir()
+	if _, err := ctl.Exclude(secret); err != nil {
+		t.Fatal(err)
+	}
+	t1 := now.Format(time.RFC3339)
+	post(t, ts.URL+"/v1/events", fmt.Sprintf(`[{"time":%q,"kind":"prompt","project":"hidden","prompt_text":"a prompt in the secret folder","cwd":%q}]`, t1, secret)).Body.Close()
+	post(t, ts.URL+"/v1/events", fmt.Sprintf(`[
+		{"time":%q,"kind":"session_start","project":"hidden","harness":"opencode"},
+		{"time":%q,"kind":"edit","project":"hidden","lines_added":3},
+		{"time":%q,"kind":"stop","project":"hidden"},
+		{"time":%q,"kind":"edit","project":"open","lines_added":1}
+	]`, t1, t1, t1, t1)).Body.Close()
+	// WakaTime heartbeats without an entity for that project are dropped too.
+	post(t, ts.URL+"/api/v1/users/current/heartbeats", fmt.Sprintf(`[{"time":%d,"project":"hidden"},{"time":%d,"project":"open"}]`, now.Unix(), now.Unix())).Body.Close()
+	evs, _ := s.Range(now.Add(-time.Minute), now.Add(time.Minute))
+	for _, e := range evs {
+		if e.Project == "hidden" {
+			t.Fatalf("excluded project leaked: %+v", e)
+		}
+	}
+	if len(evs) != 2 {
+		t.Fatalf("stored %d events, want the 2 from the open project: %+v", len(evs), evs)
+	}
+	// Including the folder again lets the project through.
+	if _, err := ctl.Include(secret); err != nil {
+		t.Fatal(err)
+	}
+	post(t, ts.URL+"/v1/events", fmt.Sprintf(`[{"time":%q,"kind":"stop","project":"hidden"}]`, t1)).Body.Close()
+	if evs, _ = s.Range(now.Add(-time.Minute), now.Add(time.Minute)); len(evs) != 3 {
+		t.Fatalf("after include stored %d, want 3", len(evs))
+	}
+}

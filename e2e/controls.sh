@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # E2E for the local controls, run against the real binary on a throwaway port and data dir:
-# exclude, pause/resume, test-run detection and prompt retention. Needs: go, sqlite3.
+# exclude, pause/resume, test-run detection and prompt retention. Needs: go, sqlite3, curl.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 S=$(mktemp -d); trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$S"' EXIT
@@ -20,6 +20,16 @@ hook UserPromptSubmit "$S/open" "fix the retry loop in the syncer please"; sleep
 "$VT" exclude "$S/secret" >/dev/null
 hook UserPromptSubmit "$S/secret" "this must never be recorded anywhere"; sleep 0.3
 [ "$(count prompt)" = 1 ] || fail "excluded folder was recorded"
+
+# Plugins that post directly (OpenCode, Amp, pi): a cwd-less event for a project last seen in an
+# excluded folder is dropped too, and one invalid event no longer drops the rest of a batch.
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+post() { curl -fsS -H 'content-type: application/json' --data-binary "$1" "$VIBETIME_URL/v1/events" >/dev/null; }
+post "[{\"time\":\"$now\",\"kind\":\"prompt\",\"project\":\"secret\",\"prompt_text\":\"a plugin prompt in the secret folder\",\"cwd\":\"$S/secret\"}]"
+post "[{\"time\":\"$now\",\"kind\":\"edit\",\"project\":\"secret\",\"lines_added\":3}]"
+[ "$(count edit)" = 0 ] || fail "cwd-less event from an excluded project was recorded"
+post "[{\"kind\":\"bogus\"},{\"time\":\"$now\",\"kind\":\"edit\",\"project\":\"open\",\"lines_added\":1,\"cwd\":\"$S/open\"}]"
+[ "$(count edit)" = 1 ] || fail "one invalid event dropped the rest of the batch"
 
 "$VT" pause 1h >/dev/null
 hook UserPromptSubmit "$S/open" "paused so this is dropped as well"; sleep 0.3

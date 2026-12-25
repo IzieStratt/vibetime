@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IzieStratt/vibetime/internal/client"
 	"github.com/IzieStratt/vibetime/internal/store"
+	"github.com/IzieStratt/vibetime/internal/verify"
 )
 
 func guarded(t *testing.T) (http.Handler, *store.Store) {
@@ -69,8 +71,8 @@ func TestGuardBlocksBrowserAttacks(t *testing.T) {
 func TestStaleAndFutureEventsDropped(t *testing.T) {
 	h, s := guarded(t)
 	for d, accept := range map[time.Duration]bool{
-		0: true, -4 * time.Minute: true, 30 * time.Second: true,
-		-6 * time.Minute: false, -30 * 24 * time.Hour: false, 2 * time.Minute: false,
+		0: true, -80 * time.Second: true, 30 * time.Second: true,
+		-2 * time.Minute: false, -4 * time.Minute: false, -30 * 24 * time.Hour: false, 2 * time.Minute: false,
 	} {
 		w := do(h, "POST", "127.0.0.1:1", "", "application/json", evAt(d))
 		var m map[string]any
@@ -99,14 +101,22 @@ func TestBackfillViaWakaTimeBlocked(t *testing.T) {
 
 func jsonNum(t time.Time) string { b, _ := json.Marshal(t.Unix()); return string(b) }
 
-func TestInvalidBatchStoresNothing(t *testing.T) {
+// One bad event used to make the agent answer 400 for the whole batch, and the client drops a
+// batch on any 4xx, so every good event alongside it was lost.
+func TestInvalidEventSkippedRestOfBatchKept(t *testing.T) {
 	h, s := guarded(t)
-	body := `[` + strings.Trim(evAt(0), "[]") + `,{"kind":"bogus"}]`
-	if w := do(h, "POST", "127.0.0.1:1", "", "application/json", body); w.Code != 400 {
-		t.Fatalf("code %d", w.Code)
+	body := `[{"kind":"bogus"},` + strings.Trim(evAt(0), "[]") + `,{"time":"` + now.Format(time.RFC3339) + `","kind":"idle"}]`
+	w := do(h, "POST", "127.0.0.1:1", "", "application/json", body)
+	var m struct {
+		Accepted int
+		Rejected []struct{ Index int }
 	}
-	if links, _ := s.Links(); len(links) != 0 {
-		t.Fatal("partial batch stored")
+	json.Unmarshal(w.Body.Bytes(), &m)
+	if w.Code != 202 || m.Accepted != 1 || len(m.Rejected) != 2 || m.Rejected[0].Index != 0 || m.Rejected[1].Index != 2 {
+		t.Fatalf("code %d body %s", w.Code, w.Body.String())
+	}
+	if links, _ := s.Links(); len(links) != 1 {
+		t.Fatalf("stored %d, want the one valid event", len(links))
 	}
 }
 
@@ -114,11 +124,24 @@ func TestPluginsCannotFakePresence(t *testing.T) {
 	h, s := guarded(t)
 	for _, k := range []string{"idle", "active", "agent_driving", "fake_input"} {
 		body := `[{"time":"` + now.Format(time.RFC3339) + `","kind":"` + k + `"}]`
-		if w := do(h, "POST", "127.0.0.1:1", "", "application/json", body); w.Code != 400 {
-			t.Errorf("%s accepted: %d", k, w.Code)
+		w := do(h, "POST", "127.0.0.1:1", "", "application/json", body)
+		if w.Code != 202 || !strings.Contains(w.Body.String(), `"rejected":[{"index":0`) || !strings.Contains(w.Body.String(), `"accepted":0`) {
+			t.Errorf("%s not rejected: %d %s", k, w.Code, w.Body.String())
 		}
 	}
 	if links, _ := s.Links(); len(links) != 0 {
 		t.Fatal("stored")
+	}
+}
+
+// Events the agent accepts must still be anchored in time when the server verifies them:
+// the agent syncs once a minute, so an accepted event can be up to DefaultMaxSkew plus a minute
+// old by then, which has to be inside the server's AnchorSlack or it is flagged as backfilled.
+func TestMaxSkewFitsInsideServerAnchorSlack(t *testing.T) {
+	if DefaultMaxSkew+time.Minute >= verify.AnchorSlack {
+		t.Fatalf("DefaultMaxSkew %v + 1m sync interval must be < verify.AnchorSlack %v", DefaultMaxSkew, verify.AnchorSlack)
+	}
+	if client.MaxSpoolAge > DefaultMaxSkew {
+		t.Fatalf("client.MaxSpoolAge %v keeps events the agent would reject (DefaultMaxSkew %v)", client.MaxSpoolAge, DefaultMaxSkew)
 	}
 }

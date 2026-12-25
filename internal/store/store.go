@@ -49,29 +49,19 @@ func Open(path string) (*Store, error) {
 	}
 	// WAL + busy_timeout lets a reader (e.g. `vibetime submit` or tests) coexist with the
 	// running agent's writer; without WAL, Windows file-locking blocks the second opener.
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	// busy_timeout comes first: switching to WAL takes a lock, and two fresh openers racing on
+	// it would otherwise fail at once with SQLITE_BUSY.
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS events (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		ts INTEGER NOT NULL,
-		body TEXT NOT NULL,
-		hash TEXT NOT NULL)`); err != nil {
+	if err := migrate(db); err != nil {
+		db.Close()
 		return nil, err
-	}
-	var hasEnc int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'prompt_enc'`).Scan(&hasEnc); err != nil {
-		return nil, err
-	}
-	if hasEnc == 0 {
-		if _, err := db.Exec(`ALTER TABLE events ADD COLUMN prompt_enc BLOB`); err != nil {
-			return nil, err
-		}
 	}
 	s := &Store{db: db, head: chain.Genesis}
-	key, err := keyFor(dir, memory)
+	key, err := keyFor(db, dir, memory)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -81,45 +71,149 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	if err := db.QueryRow(`SELECT hash FROM events ORDER BY id DESC LIMIT 1`).Scan(&s.head); err != nil && err != sql.ErrNoRows {
+		db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
+// migrate creates the schema. Two processes can open a fresh database at once (the agent and a
+// CLI command), so a column that appears between the check and the ALTER is not an error.
+func migrate(db *sql.DB) error {
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS events (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts INTEGER NOT NULL,
+		body TEXT NOT NULL,
+		hash TEXT NOT NULL)`); err != nil {
+		return err
+	}
+	var hasEnc int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'prompt_enc'`).Scan(&hasEnc); err != nil {
+		return err
+	}
+	if hasEnc == 0 {
+		if _, err := db.Exec(`ALTER TABLE events ADD COLUMN prompt_enc BLOB`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return err
+		}
+	}
+	return nil
+}
+
 // keyFor returns the 32-byte prompt key: the file in dir, created with mode 0600 if missing. An
 // in-memory database gets a throwaway key.
-func keyFor(dir string, memory bool) ([]byte, error) {
+//
+// The key is written to a temp file, synced, and then hard-linked into place, so a crash or a
+// racing opener never sees a short key file and two openers can never end up with different
+// keys. A 0-byte key file (left by older versions that crashed mid-write) is replaced when no
+// prompt text has been encrypted yet; with encrypted text present it is an error, because a new
+// key could not read it.
+func keyFor(db *sql.DB, dir string, memory bool) ([]byte, error) {
 	k := make([]byte, 32)
 	if memory {
 		_, err := rand.Read(k)
 		return k, err
 	}
 	p := filepath.Join(dir, KeyFile)
-	b, err := os.ReadFile(p)
-	if err == nil {
-		if len(b) != 32 {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile(p)
+		switch {
+		case err == nil && len(b) == 32:
+			return b, nil
+		case err == nil && len(b) == 0:
+			// A brand-new file may still be being written by an opener on a filesystem without
+			// hard links; only an old empty file is a leftover.
+			if st, serr := os.Stat(p); serr == nil && time.Since(st.ModTime()) < 2*time.Second && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+			var n int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE prompt_enc IS NOT NULL`).Scan(&n); err != nil {
+				return nil, err
+			}
+			if n > 0 {
+				return nil, fmt.Errorf("%s is empty but the database holds encrypted prompt text; restore the key file", p)
+			}
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+		case err == nil:
 			return nil, fmt.Errorf("%s: want a 32-byte key, have %d bytes", p, len(b))
+		case !errors.Is(err, os.ErrNotExist):
+			return nil, err
+		default:
+			if _, err := rand.Read(k); err != nil {
+				return nil, err
+			}
+			created, err := createKey(p, k)
+			if err != nil {
+				return nil, err
+			}
+			if created {
+				return k, nil
+			}
 		}
-		return b, nil
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("%s: could not create or read the key file", p)
+		}
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+}
+
+// createKey atomically creates p holding k. It reports false if p already exists.
+func createKey(p string, k []byte) (bool, error) {
+	f, err := os.CreateTemp(filepath.Dir(p), KeyFile+".*.tmp")
+	if err != nil {
+		return false, err
 	}
-	if _, err := rand.Read(k); err != nil {
-		return nil, err
+	tmp := f.Name() // CreateTemp makes it 0600
+	defer os.Remove(tmp)
+	if _, err := f.Write(k); err != nil {
+		f.Close()
+		return false, err
 	}
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return false, err
+	}
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	// A hard link never replaces an existing file, so the first opener's key wins.
+	err = os.Link(tmp, p)
+	if err == nil {
+		syncDir(filepath.Dir(p))
+		return true, nil
+	}
 	if errors.Is(err, os.ErrExist) {
-		return keyFor(dir, memory) // another opener created it first
+		return false, nil
+	}
+	// Filesystems without hard links: fall back to an exclusive create of the final name and a
+	// single full write, then sync. Not crash-proof, but racing openers still agree.
+	g, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
 	}
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	defer f.Close()
-	if _, err := f.Write(k); err != nil {
-		return nil, err
+	if _, err := g.Write(k); err != nil {
+		g.Close()
+		os.Remove(p)
+		return false, err
 	}
-	return k, nil
+	if err := g.Sync(); err != nil {
+		g.Close()
+		return false, err
+	}
+	return true, g.Close()
+}
+
+// syncDir makes a new directory entry durable (a no-op where directories can't be opened).
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
 }
 
 func newAEAD(key []byte) (cipher.AEAD, error) {
@@ -246,17 +340,30 @@ func (s *Store) Range(from, to time.Time) ([]event.Event, error) {
 // Scrub deletes the stored prompt text of events older than before. For each such event it
 // rewrites the body to its redacted form and drops the encrypted text. Before rewriting a row it
 // recomputes that row's chain hash from the full event and refuses to touch a row that does not
-// match, so scrubbing can never break verification. It returns how many events were scrubbed.
+// match, so scrubbing can never break verification; such rows are skipped and reported in the
+// error after the others are scrubbed. It returns how many events were scrubbed.
+//
+// A cutoff before minScrubCutoff is refused as a no-op: such a time does not fit in the int64
+// nanoseconds the store compares against and would wrap around to scrub everything. All rows
+// are rewritten in one transaction, so a failure leaves the database as it was.
 func (s *Store) Scrub(before time.Time) (int, error) {
+	if before.Before(minScrubCutoff) || before.After(maxScrubCutoff) {
+		return 0, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
 	type row struct {
 		id   int64
 		body string
 		hash string
 		enc  []byte
 	}
-	rows, err := s.db.Query(`SELECT id, body, hash, prompt_enc FROM events
+	rows, err := tx.Query(`SELECT id, body, hash, prompt_enc FROM events
 		WHERE ts < ? AND (prompt_enc IS NOT NULL OR instr(body, '"prompt_text"') > 0) ORDER BY id`, before.UnixNano())
 	if err != nil {
 		return 0, err
@@ -275,33 +382,49 @@ func (s *Store) Scrub(before time.Time) (int, error) {
 		return 0, err
 	}
 	n := 0
+	var mismatch error
 	for _, r := range todo {
 		var e event.Event
 		if err := json.Unmarshal([]byte(r.body), &e); err != nil {
-			return n, err
+			return 0, err
 		}
 		s.restore(&e, r.hash, r.enc)
 		// The stored hash must be reproducible from the full event; otherwise leave the row alone.
 		prev := chain.Genesis
-		err := s.db.QueryRow(`SELECT hash FROM events WHERE id < ? ORDER BY id DESC LIMIT 1`, r.id).Scan(&prev)
+		err := tx.QueryRow(`SELECT hash FROM events WHERE id < ? ORDER BY id DESC LIMIT 1`, r.id).Scan(&prev)
 		if err != nil && err != sql.ErrNoRows {
-			return n, err
+			return 0, err
 		}
 		h, err := chain.Next(prev, e)
 		if err != nil {
-			return n, err
+			return 0, err
 		}
 		if h != r.hash {
-			return n, fmt.Errorf("event %d does not match its chain hash; refusing to scrub", r.id)
+			// Leave this row alone but keep scrubbing the others: one bad row must not keep
+			// every later prompt on disk forever.
+			if mismatch == nil {
+				mismatch = fmt.Errorf("event %d does not match its chain hash; refusing to scrub it", r.id)
+			}
+			continue
 		}
 		b, _ := json.Marshal(e.Redacted())
-		if _, err := s.db.Exec(`UPDATE events SET body = ?, prompt_enc = NULL WHERE id = ?`, string(b), r.id); err != nil {
-			return n, err
+		if _, err := tx.Exec(`UPDATE events SET body = ?, prompt_enc = NULL WHERE id = ?`, string(b), r.id); err != nil {
+			return 0, err
 		}
 		n++
 	}
-	return n, nil
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, mismatch
 }
+
+// Scrub cutoffs outside this range are ignored (see Scrub). time.UnixNano is only defined
+// between 1678 and 2262.
+var (
+	minScrubCutoff = time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC)
+	maxScrubCutoff = time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC)
+)
 
 // DB exposes the handle for tests.
 func (s *Store) DB() *sql.DB { return s.db }

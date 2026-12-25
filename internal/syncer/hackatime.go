@@ -26,7 +26,10 @@ func FetchHackatime(base, key string, from, to time.Time, hc *http.Client) ([]se
 			end = to
 		}
 		q := url.Values{"start": {start.Format("2006-01-02")}, "end": {end.Format("2006-01-02")}}
-		req, _ := http.NewRequest("GET", base+"/users/current/summaries?"+q.Encode(), nil)
+		req, err := http.NewRequest("GET", base+"/users/current/summaries?"+q.Encode(), nil)
+		if err != nil {
+			return nil, fmt.Errorf("hackatime: bad URL %q: %w", base, err)
+		}
 		req.Header.Set("Authorization", "Bearer "+key)
 		r, err := hc.Do(req)
 		if err != nil {

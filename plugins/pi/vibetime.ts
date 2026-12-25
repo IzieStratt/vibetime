@@ -22,13 +22,14 @@ export function editLines(input: any) {
 
 // toEvent maps one pi lifecycle event to a vibetime event (or null to ignore). Pure/testable.
 export function toEvent(channel: string, event: any, cwd: string, now = new Date()) {
-  const base = { time: now.toISOString(), project: projectOf(cwd), harness: "pi" as const };
+  // cwd rides on every event so the agent can drop events from excluded folders (it is never stored).
+  const base = { time: now.toISOString(), project: projectOf(cwd), harness: "pi" as const, cwd };
   switch (channel) {
     case "session_start":
       return { ...base, kind: "session_start" };
     case "input":
       if (event?.source === "extension") return null; // our own injected messages, not the human
-      return { ...base, kind: "prompt", prompt_text: event?.text, cwd };
+      return { ...base, kind: "prompt", prompt_text: event?.text };
     case "tool_call": {
       const t = event?.toolName;
       if (t === "write") return { ...base, kind: "edit", lines_added: lines(event?.input?.content) };
@@ -49,15 +50,17 @@ export default function (pi: ExtensionAPI) {
   const channels = ["session_start", "input", "tool_call", "agent_end"] as const;
   for (const channel of channels) {
     pi.on(channel, async (event: any, ctx: any) => {
-      const e = toEvent(channel, event, cwdOf(ctx));
-      if (e) {
-        try {
-          await fetch(`${URL}/v1/events`, {
+      try {
+        const e = toEvent(channel, event, cwdOf(ctx));
+        // Fire-and-forget: pi awaits these handlers (tool_call runs before the tool), so
+        // awaiting the POST would delay every prompt and tool while the agent is slow or down.
+        if (e) {
+          void fetch(`${URL}/v1/events`, {
             method: "POST", headers: { "content-type": "application/json" },
             body: JSON.stringify([e]), signal: AbortSignal.timeout(500),
-          });
-        } catch {}
-      }
+          }).catch(() => {});
+        }
+      } catch {}
       if (channel === "input") return { action: "continue" }; // never block input
     });
   }

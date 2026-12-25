@@ -23,7 +23,7 @@ func TestPlans(t *testing.T) {
 			t.Errorf("%s: exe/serve missing: %s", goos, all)
 		}
 	}
-	if p, _ := For("windows", `C:\x\vibetime.exe`, ""); !strings.Contains(strings.Join(p.Commands[0], " "), "LIMITED") {
+	if p, _ := For("windows", `C:\x\vibetime.exe`, ""); !strings.Contains(p.Content, "<RunLevel>LeastPrivilege</RunLevel>") {
 		t.Fatal("windows task must not need admin")
 	}
 	if p, _ := For("darwin", "/a&b<c", "/h"); !strings.Contains(p.Content, "/a&amp;b&lt;c") {
