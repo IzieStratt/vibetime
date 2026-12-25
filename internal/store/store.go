@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,12 +57,13 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if err := migrate(db); err != nil {
+	if err := retryBusy(func() error { return migrate(db) }); err != nil {
 		db.Close()
 		return nil, err
 	}
 	s := &Store{db: db, head: chain.Genesis}
-	key, err := keyFor(db, dir, memory)
+	var key []byte
+	err = retryBusy(func() (e error) { key, e = keyFor(db, dir, memory); return })
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -70,11 +72,32 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := db.QueryRow(`SELECT hash FROM events ORDER BY id DESC LIMIT 1`).Scan(&s.head); err != nil && err != sql.ErrNoRows {
+	if err := retryBusy(func() error {
+		return db.QueryRow(`SELECT hash FROM events ORDER BY id DESC LIMIT 1`).Scan(&s.head)
+	}); err != nil && err != sql.ErrNoRows {
 		db.Close()
 		return nil, err
 	}
 	return s, nil
+}
+
+// retryBusy runs f again while SQLite reports the database as locked, for up to 10 seconds.
+// Switching a fresh database to WAL needs an exclusive lock, and on Windows SQLite can return
+// SQLITE_BUSY for it straight away without waiting out busy_timeout.
+func retryBusy(f func() error) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for wait := 10 * time.Millisecond; ; wait = min(wait*2, 250*time.Millisecond) {
+		err := f()
+		if err == nil || !isBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(wait + time.Duration(mrand.Int64N(int64(wait))))
+	}
+}
+
+func isBusy(err error) bool {
+	m := err.Error()
+	return strings.Contains(m, "SQLITE_BUSY") || strings.Contains(m, "database is locked")
 }
 
 // migrate creates the schema. Two processes can open a fresh database at once (the agent and a
