@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/IzieStratt/vibetime/internal/attend"
+	"github.com/IzieStratt/vibetime/internal/codexlog"
 	"github.com/IzieStratt/vibetime/internal/control"
 	"github.com/IzieStratt/vibetime/internal/event"
 	"github.com/IzieStratt/vibetime/internal/hooks"
@@ -29,6 +30,8 @@ type Server struct {
 	MaxSkew time.Duration // 0 = DefaultMaxSkew
 	// Control holds the user's exclusions, pause and forwarding settings (nil = none).
 	Control *control.Store
+	// Codex, when set, reads Codex's own logs, which also carry what its notify hook sends.
+	Codex *codexlog.Reader
 }
 
 // settings returns the current controls; with no control store, nothing is excluded or paused.
@@ -109,12 +112,49 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		valid = append(valid, e)
 	}
-	cfg := s.settings()
-	if cfg.Paused(s.now()) {
+	// The notify hook repeats prompts already read from Codex's log: read the log up to now,
+	// then drop the repeats.
+	if s.Codex != nil {
+		s.Codex.Poll()
+		kept := valid[:0]
+		for _, e := range valid {
+			if e.Harness != "codex" || e.Kind != event.Prompt || !s.Codex.SawPrompt(e.PromptText) {
+				kept = append(kept, e)
+			}
+		}
+		valid = kept
+	}
+	res, err := s.record(valid)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	if res.paused {
 		writeJSON(w, 202, map[string]any{"accepted": 0, "stale": 0, "paused": true, "rejected": rejected, "head": s.Store.Head()})
 		return
 	}
-	accepted, stale, excluded := 0, 0, 0
+	writeJSON(w, 202, map[string]any{"accepted": res.accepted, "stale": res.stale, "excluded": res.excluded, "rejected": rejected, "head": s.Store.Head()})
+}
+
+type recorded struct {
+	accepted, stale, excluded int
+	paused                    bool
+}
+
+// Record stores events read on this machine, under the same pause, exclusion and freshness
+// rules as events that arrive over HTTP.
+func (s *Server) Record(evs []event.Event) error {
+	_, err := s.record(evs)
+	return err
+}
+
+func (s *Server) record(valid []event.Event) (recorded, error) {
+	var res recorded
+	cfg := s.settings()
+	if cfg.Paused(s.now()) {
+		res.paused = true
+		return res, nil
+	}
 	for _, e := range valid {
 		// Note the folder before the exclusion check: presence is gated by the most recent folder
 		// the user was in, and that includes an excluded one, so presence there is withheld.
@@ -127,11 +167,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			if s.Control != nil {
 				s.Control.NoteExcludedProject(e.Project, e.Cwd)
 			}
-			excluded++
+			res.excluded++
 			continue
 		}
 		if e.Cwd == "" && s.Control != nil && s.Control.ProjectExcluded(cfg, e.Project) {
-			excluded++
+			res.excluded++
 			continue
 		}
 		// Plugins that post directly can't score relevance themselves: do it here from the
@@ -141,16 +181,15 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		e.Cwd = ""
 		if !s.fresh(e) {
-			stale++
+			res.stale++
 			continue
 		}
 		if _, err := s.Store.Append(e); err != nil {
-			writeJSON(w, 500, map[string]string{"error": err.Error()})
-			return
+			return res, err
 		}
-		accepted++
+		res.accepted++
 	}
-	writeJSON(w, 202, map[string]any{"accepted": accepted, "stale": stale, "excluded": excluded, "rejected": rejected, "head": s.Store.Head()})
+	return res, nil
 }
 
 type wakaHB struct {

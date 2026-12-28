@@ -18,6 +18,7 @@ import (
 
 	"github.com/IzieStratt/vibetime/internal/api"
 	"github.com/IzieStratt/vibetime/internal/client"
+	"github.com/IzieStratt/vibetime/internal/codexlog"
 	"github.com/IzieStratt/vibetime/internal/control"
 	"github.com/IzieStratt/vibetime/internal/driver"
 	"github.com/IzieStratt/vibetime/internal/event"
@@ -270,7 +271,17 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 		bg(func() { sy.Run(time.Minute, ctx.Done(), func(err error) { fmt.Fprintln(stderr, "sync:", err) }) })
 		fmt.Fprintf(stderr, "syncing to %s as device %s\n", cfg.Server, cfg.Device)
 	}
-	srv := &http.Server{Addr: *addr, Handler: (&api.Server{Store: s, Now: time.Now, Control: ctl}).Handler(), ReadHeaderTimeout: 5 * time.Second}
+	local := &api.Server{Store: s, Now: time.Now, Control: ctl}
+	// Codex writes its own session logs: following them needs no setup.
+	if dir := codexlog.DefaultDir(); dir != "" && os.Getenv("VIBETIME_CODEX_LOGS") != "off" {
+		local.Codex = &codexlog.Reader{Dir: dir, Now: time.Now, Emit: func(evs []event.Event) {
+			if err := local.Record(evs); err != nil {
+				fmt.Fprintln(stderr, "codex log:", err)
+			}
+		}}
+		bg(func() { local.Codex.Run(ctx, 2*time.Second) })
+	}
+	srv := &http.Server{Addr: *addr, Handler: local.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	fmt.Fprintf(stderr, "vibetime listening on %s (db %s)\n", *addr, *db)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
