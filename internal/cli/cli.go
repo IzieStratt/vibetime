@@ -49,6 +49,8 @@ usage: vibetime <command> [flags]
 commands:
   serve              run the local agent (loopback HTTP + presence watcher); default
   hook <harness>     forward a harness hook payload (claude-code, codex, gemini-cli, ...)
+  setup [tool...]    add vibetime to the AI tools on this computer (-dry-run, -yes, -remove)
+  doctor             check that tracking works and say how to fix what doesn't
   status [-days N]   show today/total attended time, split hands-on/steering/watching
   login              -server URL (-handle NAME | -token TOKEN)
   submit             -project NAME -repo REPO -from RFC3339 [-to RFC3339] [-include-prompts]
@@ -104,6 +106,10 @@ func RunContext(ctx context.Context, args []string, stdin io.Reader, stderr io.W
 		return importHackatime(args[1:], stderr)
 	case "service":
 		return svc(args[1:], stderr)
+	case "setup":
+		return setupCmd(args[1:], stdin, stderr)
+	case "doctor":
+		return doctor(args[1:], stderr)
 	case "exclude":
 		return exclude(args[1:], stderr)
 	case "pause":
