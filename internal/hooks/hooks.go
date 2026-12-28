@@ -45,6 +45,11 @@ func testRunEvent(base event.Event, command string, pass bool) []event.Event {
 	return []event.Event{base}
 }
 
+// TestRun is testRunEvent for log readers: nil unless command runs tests.
+func TestRun(base event.Event, command string, pass bool) []event.Event {
+	return testRunEvent(base, command, pass)
+}
+
 // ProjectFor names the project for a working directory: the git top-level folder name,
 // falling back to the directory's own name.
 var ProjectFor = defaultProjectFor
