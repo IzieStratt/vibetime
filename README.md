@@ -16,12 +16,13 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/IzieStratt/vibetime/main/scripts/install.ps1 | iex
 ```
 
-Both check the release checksum, start the agent at login and run `vibetime setup`, with no admin rights.
+Both check the release checksum and run `vibetime init`, with no admin rights.
 
-Or with Homebrew:
+Or with Homebrew (no `brew tap` or `brew trust` needed), then finish with one command:
 
 ```sh
 brew install --cask IzieStratt/tap/vibetime
+vibetime init
 ```
 
 Or download the archive for your OS from Releases (Windows 32/64-bit and ARM, macOS, Linux deb/rpm/tar), or on Nix:
@@ -31,14 +32,14 @@ nix run github:IzieStratt/vibetime           # run once without installing
 nix profile install github:IzieStratt/vibetime   # install the agent + server
 ```
 
-Then:
+`vibetime init` opens the sign-in page, takes the token you paste, starts the agent at login and sets up your AI tools. Use `-server URL` for another server, or `-local` to skip signing in. The steps also work on their own:
 
 ```sh
 vibetime login -server https://YOUR-SERVER -token vt_...   # token from YOUR-SERVER/auth/login
 vibetime service install                                   # starts at login, no admin needed
 ```
 
-Then connect your AI tools. `vibetime setup` finds Claude Code, Codex CLI, Gemini CLI, Cursor, Copilot, Augment, OpenCode, Amp and pi, shows the files it will change, and asks first. It only touches its own entries, keeps a `.vibetime.bak` copy of any shared file (keys may be re-sorted in JSON files), and leaves a file it can't parse alone.
+To connect AI tools yourself: `vibetime setup` finds Claude Code, Codex CLI, Gemini CLI, Cursor, Copilot, Augment, OpenCode, Amp and pi, shows the files it will change, and asks first. It only touches its own entries, keeps a `.vibetime.bak` copy of any shared file (keys may be re-sorted in JSON files), and leaves a file it can't parse alone.
 
 ```sh
 vibetime setup            # or: vibetime setup claude-code cursor
