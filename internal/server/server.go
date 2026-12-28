@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -385,10 +386,41 @@ type Stats struct {
 // devices or projects reported it (B4). Overlapping minutes are split proportionally.
 func (s *Server) UserStats(u user) (Stats, error) {
 	now := s.Now().UTC()
-	since := now.Add(-30 * 24 * time.Hour).Unix()
-	rows, err := s.DB.Query(`SELECT project, minute, seconds FROM minutes WHERE user_id = ? AND minute >= ?`, u.ID, since)
-	if err != nil {
+	month := now.Add(-30 * 24 * time.Hour).Unix()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Unix()
+	week := now.Add(-7 * 24 * time.Hour).Unix()
+	st := Stats{Handle: u.Handle}
+	var err error
+	var m attendance
+	if m, err = s.attended(u, month, math.MaxInt64); err != nil {
 		return Stats{}, err
+	}
+	st.Projects = m.projects
+	sum := func(from int64) (int64, error) {
+		a, err := s.attended(u, from, math.MaxInt64)
+		return a.total, err
+	}
+	if st.TodaySeconds, err = sum(today); err != nil {
+		return Stats{}, err
+	}
+	if st.WeekSeconds, err = sum(week); err != nil {
+		return Stats{}, err
+	}
+	return st, nil
+}
+
+type attendance struct {
+	projects map[string]int64
+	total    int64 // at most 60s per minute
+	first    int64 // first minute with a row, 0 if none
+}
+
+// attended adds up the minutes in [from, to).
+func (s *Server) attended(u user, from, to int64) (attendance, error) {
+	var a attendance
+	rows, err := s.DB.Query(`SELECT project, minute, seconds FROM minutes WHERE user_id = ? AND minute >= ? AND minute < ?`, u.ID, from, to)
+	if err != nil {
+		return a, err
 	}
 	defer rows.Close()
 	type pm struct {
@@ -401,33 +433,29 @@ func (s *Server) UserStats(u user) (Stats, error) {
 		var m, sec int64
 		rows.Scan(&p, &m, &sec)
 		perMin[m] = append(perMin[m], pm{p, sec})
+		if a.first == 0 || m < a.first {
+			a.first = m
+		}
 	}
-	st := Stats{Handle: u.Handle, Projects: map[string]int64{}}
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Unix()
-	week := now.Add(-7 * 24 * time.Hour).Unix()
 	frac := map[string]float64{}
-	for m, list := range perMin {
+	for _, list := range perMin {
 		var total int64
 		for _, x := range list {
 			total += x.sec
 		}
 		capped := min(total, 60)
-		if m >= today {
-			st.TodaySeconds += capped
-		}
-		if m >= week {
-			st.WeekSeconds += capped
-		}
+		a.total += capped
 		for _, x := range list {
 			if total > 0 {
 				frac[x.project] += float64(x.sec) * float64(capped) / float64(total)
 			}
 		}
 	}
+	a.projects = map[string]int64{}
 	for p, f := range frac {
-		st.Projects[p] = int64(f + 0.5)
+		a.projects[p] = int64(f + 0.5)
 	}
-	return st, rows.Err()
+	return a, rows.Err()
 }
 
 func (s *Server) visible(w http.ResponseWriter, r *http.Request) (user, bool) {
@@ -449,7 +477,19 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, st)
+	data, bad, err := s.hackatimeStats(u, r.URL.Query())
+	if bad != nil {
+		fail(w, 400, bad.Error())
+		return
+	}
+	if err != nil {
+		fail(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, struct {
+		Stats
+		Data hackatimeData `json:"data"`
+	}{st, data})
 }
 
 // badge serves a shields.io endpoint badge (https://img.shields.io/endpoint?url=...) with the
