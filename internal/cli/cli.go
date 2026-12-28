@@ -599,16 +599,68 @@ func status(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	fmt.Fprint(Stdout, report.Render(evs, now, *days, time.Local))
-	if cfg, err := (&control.Store{Dir: dataDir()}).Load(); err == nil {
+	cfg, cfgErr := (&control.Store{Dir: dataDir()}).Load()
+	printState(cfgErr == nil && cfg.Paused(now))
+	fmt.Fprint(Stdout, colorReport(report.Render(evs, now, *days, time.Local)))
+	if cfgErr == nil {
 		if cfg.Paused(now) {
-			fmt.Fprintf(Stdout, "recording paused until %s (vibetime resume to end early)\n", cfg.PausedUntil.Local().Format("Mon 15:04"))
+			fmt.Fprintln(Stdout, paint(yellow, fmt.Sprintf("recording paused until %s (vibetime resume to end early)", cfg.PausedUntil.Local().Format("Mon 15:04"))))
 		}
 		if len(cfg.Excluded) > 0 {
 			fmt.Fprintf(Stdout, "excluded folders: %d (vibetime exclude -list)\n", len(cfg.Excluded))
 		}
 	}
 	return 0
+}
+
+// printState says up front whether anything is being recorded and where it goes.
+func printState(paused bool) {
+	c := &http.Client{Timeout: time.Second}
+	res, err := c.Get(agentURL() + "/v1/health")
+	running := err == nil && res.StatusCode == 200
+	if err == nil {
+		res.Body.Close()
+	}
+	switch {
+	case !running:
+		fmt.Fprint(Stdout, paint(red, "● not running")+": run `vibetime service install`")
+	case paused:
+		fmt.Fprint(Stdout, paint(yellow, "● paused"))
+	default:
+		fmt.Fprint(Stdout, paint(green, "● recording"))
+	}
+	if cfg, err := syncer.LoadConfig(dataDir()); err == nil && cfg.Server != "" {
+		fmt.Fprintf(Stdout, " · syncing to %s\n\n", cfg.Server)
+	} else {
+		fmt.Fprint(Stdout, " · not signed in, hours stay on this computer\n\n")
+	}
+}
+
+// colorReport highlights the plain report line by line, so its text is the same either way.
+func colorReport(r string) string {
+	if !colorOn(Stdout) {
+		return r
+	}
+	lines := strings.Split(r, "\n")
+	for i, l := range lines {
+		switch {
+		case i == 0:
+			lines[i] = paint(bold, l)
+		case strings.HasPrefix(l, "  Today "):
+			lines[i] = "  Today    " + paint("1;32", strings.TrimPrefix(l, "  Today    "))
+		case strings.HasPrefix(l, "  Total "):
+			if at := strings.LastIndex(l, "   "); at > len("  Total    ") {
+				lines[i] = "  Total    " + paint(bold, l[len("  Total    "):at]) + "   " + paint(cyan, l[at+3:])
+			}
+		case strings.HasPrefix(l, "  Project "):
+			lines[i] = paint(dim, l)
+		case strings.HasPrefix(l, "  How you worked:"):
+			lines[i] = paint(cyan, l)
+		case strings.HasPrefix(l, "  Unverified"), strings.HasPrefix(l, "  Agent driving"), strings.HasPrefix(l, "  Fake input"), strings.HasPrefix(l, "  No tracked time"):
+			lines[i] = paint(yellow, l)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func exclude(args []string, stderr io.Writer) int {
