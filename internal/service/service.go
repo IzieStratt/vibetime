@@ -65,7 +65,7 @@ Nice=10
 [Install]
 WantedBy=default.target
 `,
-			Commands: [][]string{{"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "enable", "--now", "vibetime.service"}},
+			Commands: [][]string{{"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "enable", "vibetime.service"}, {"systemctl", "--user", "restart", "vibetime.service"}},
 			Remove:   [][]string{{"systemctl", "--user", "disable", "--now", "vibetime.service"}},
 		}, nil
 	case "windows":
