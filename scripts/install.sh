@@ -40,16 +40,14 @@ main() {
 	mv -f "$dir/.vibetime.new" "$dir/vibetime"
 	echo "installed $("$dir/vibetime" version) to $dir/vibetime"
 
-	"$dir/vibetime" service install || echo "couldn't start the service: run '$dir/vibetime serve' yourself"
 	# This script arrives on stdin, so ask on the terminal. Without one, change nothing.
-	if "$dir/vibetime" setup -h >/dev/null 2>&1; then
-		if (: </dev/tty) 2>/dev/null; then
-			"$dir/vibetime" setup </dev/tty || echo "run '$dir/vibetime setup' when you're ready"
-		else
-			echo "next: $dir/vibetime setup"
-		fi
-	else
+	if ! "$dir/vibetime" init -h >/dev/null 2>&1; then
+		"$dir/vibetime" service install || echo "couldn't start the service: run '$dir/vibetime serve' yourself"
 		echo "next: add the plugin for your AI tool, see the README"
+	elif (: </dev/tty) 2>/dev/null; then
+		"$dir/vibetime" init </dev/tty || echo "run '$dir/vibetime init' to finish"
+	else
+		echo "next: $dir/vibetime init"
 	fi
 	case ":$PATH:" in
 	*":$dir:"*) ;;

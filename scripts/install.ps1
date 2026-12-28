@@ -42,7 +42,9 @@
     if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
 
     Write-Host "installed $(& $exe version) to $exe"
-    & $exe service install
-    & $exe setup -h *> $null
-    if ($LASTEXITCODE -eq 0) { & $exe setup } else { Write-Host "next: add the plugin for your AI tool, see the README" }
+    & $exe init -h *> $null
+    if ($LASTEXITCODE -eq 0) { & $exe init } else {
+        & $exe service install
+        Write-Host "next: add the plugin for your AI tool, see the README"
+    }
 }
