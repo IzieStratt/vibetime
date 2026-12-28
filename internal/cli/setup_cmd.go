@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"flag"
 	"fmt"
 	"io"
@@ -99,8 +98,7 @@ func setupCmd(args []string, stdin io.Reader, stderr io.Writer) int {
 	}
 	if !*yes {
 		fmt.Fprint(Stdout, "Only vibetime's own entries change. Go ahead? [y/N] ")
-		answer, _ := bufio.NewReader(stdin).ReadString('\n')
-		if a := strings.ToLower(strings.TrimSpace(answer)); a != "y" && a != "yes" {
+		if a := strings.ToLower(readLine(stdin)); a != "y" && a != "yes" {
 			fmt.Fprintln(Stdout, "\nNothing changed.")
 			return 1
 		}
