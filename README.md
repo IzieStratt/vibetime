@@ -39,6 +39,8 @@ vibetime login -server https://YOUR-SERVER -token vt_...   # token from YOUR-SER
 vibetime service install                                   # starts at login, no admin needed
 ```
 
+**Codex needs no setup.** The agent follows the session logs Codex writes (`~/.codex/sessions`, or `CODEX_HOME`), so prompts, commands, test runs and edits are seen as they happen. It reads only new lines, never history, skips `codex exec` scripts and subagents, and follows your pause and exclusions. Set `VIBETIME_CODEX_LOGS=off` to turn it off.
+
 To connect AI tools yourself: `vibetime setup` finds Claude Code, Codex CLI, Gemini CLI, Cursor, Copilot, Augment, OpenCode, Amp and pi, shows the files it will change, and asks first. It only touches its own entries, keeps a `.vibetime.bak` copy of any shared file (keys may be re-sorted in JSON files), and leaves a file it can't parse alone.
 
 ```sh
