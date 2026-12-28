@@ -65,7 +65,7 @@ Nice=10
 [Install]
 WantedBy=default.target
 `,
-			Commands: [][]string{{"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "enable", "--now", "vibetime.service"}},
+			Commands: [][]string{{"systemctl", "--user", "daemon-reload"}, {"systemctl", "--user", "enable", "vibetime.service"}, {"systemctl", "--user", "restart", "vibetime.service"}},
 			Remove:   [][]string{{"systemctl", "--user", "disable", "--now", "vibetime.service"}},
 		}, nil
 	case "windows":
@@ -175,13 +175,23 @@ var Runner = func(args []string) error {
 }
 
 func current() (Plan, error) {
-	exe, err := os.Executable()
+	exe, home, err := Executable()
 	if err != nil {
 		return Plan{}, err
 	}
-	home, err := os.UserHomeDir()
+	return For(runtime.GOOS, exe, home)
+}
+
+// Executable returns the path to register for this binary (stable across package manager
+// upgrades) and the user's home directory.
+func Executable() (exe, home string, err error) {
+	exe, err = os.Executable()
 	if err != nil {
-		return Plan{}, err
+		return "", "", err
+	}
+	home, err = os.UserHomeDir()
+	if err != nil {
+		return "", "", err
 	}
 	cands := []string{exe}
 	// On Linux os.Executable is already resolved (/proc/self/exe); the PATH entry the user ran
@@ -193,7 +203,7 @@ func current() (Plan, error) {
 			}
 		}
 	}
-	return For(runtime.GOOS, chooseExe(cands, filepath.EvalSymlinks, home), home)
+	return chooseExe(cands, filepath.EvalSymlinks, home), home, nil
 }
 
 // chooseExe picks the binary path to register. Package managers install versioned files

@@ -4,10 +4,25 @@ Passive, privacy-friendly time tracking for building with AI. vibetime counts **
 
 ## Install (agent)
 
-On macOS and Linux with Homebrew:
+macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/IzieStratt/vibetime/main/scripts/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/IzieStratt/vibetime/main/scripts/install.ps1 | iex
+```
+
+Both check the release checksum and run `vibetime init`, with no admin rights.
+
+Or with Homebrew (no `brew tap` or `brew trust` needed), then finish with one command:
 
 ```sh
 brew install --cask IzieStratt/tap/vibetime
+vibetime init
 ```
 
 Or download the archive for your OS from Releases (Windows 32/64-bit and ARM, macOS, Linux deb/rpm/tar), or on Nix:
@@ -17,14 +32,23 @@ nix run github:IzieStratt/vibetime           # run once without installing
 nix profile install github:IzieStratt/vibetime   # install the agent + server
 ```
 
-Then:
+`vibetime init` opens the sign-in page, takes the token you paste, starts the agent at login and sets up your AI tools. Use `-server URL` for another server, or `-local` to skip signing in. The steps also work on their own:
 
 ```sh
 vibetime login -server https://YOUR-SERVER -token vt_...   # token from YOUR-SERVER/auth/login
 vibetime service install                                   # starts at login, no admin needed
 ```
 
-Then add the plugin for your harness. The paths below are relative to the `plugins/` folder, which is in this repository and in the `.tar.gz`/`.zip` release archives. The deb/rpm packages and the Nix package install only the binaries, so get `plugins/` from a checkout or a release archive:
+To connect AI tools yourself: `vibetime setup` finds Claude Code, Codex CLI, Gemini CLI, Cursor, Copilot, Augment, OpenCode, Amp and pi, shows the files it will change, and asks first. It only touches its own entries, keeps a `.vibetime.bak` copy of any shared file (keys may be re-sorted in JSON files), and leaves a file it can't parse alone.
+
+```sh
+vibetime setup            # or: vibetime setup claude-code cursor
+vibetime setup -dry-run   # only show what would change
+vibetime setup -remove    # take vibetime out again
+vibetime doctor           # is the agent running, is each tool set up, when did it last report
+```
+
+To do it by hand instead, the paths below are relative to the `plugins/` folder, which is in this repository and in the `.tar.gz`/`.zip` release archives. The deb/rpm packages and the Nix package install only the binaries, so get `plugins/` from a checkout or a release archive:
 
 | Harness | How |
 |---|---|
@@ -170,6 +194,7 @@ vibetime-server -db vibetime.db -add-reviewer fraudsquad   # prints a reviewer t
 | `/u/<handle>` | public profile, live over SSE |
 | `/review` | reviewer console: queue by risk, timeline, flags, approve / partial / reject |
 | `/auth/login` | Hack Club (OIDC) login, which issues an agent token |
+| `/api/v1/users/<handle>/stats` | public profiles only. Adds Hackatime's shape under `data` (`start_date`, `end_date` exclusive, `features=projects`), so a program that reads Hackatime stats by handle can change its base URL. These are synced minutes, not reviewed hours. Lookup by Slack ID isn't offered, to keep it private |
 | `/api/v1/submissions` | submissions API for programs, with a webhook when status changes. Each submission has `unified.airtable` with the Unified YSWS DB field names (`Code URL`, `Email`, `slack_id`, `Optional - Override Hours Spent`, `Optional - Override Hours Spent Justification`) |
 
 **Cost:** a single SQLite-backed binary. The load test (`VIBETIME_LOAD=1 go test -run LoadBudget ./internal/server`) sustains ~7,000 syncs/s on a laptop, against the ~2.5/s that Hackatime's 109,759 h/month needs on average. Storage is about 1.6 GB per month at that volume. A ~$10/month VPS fits well under the $500 cap.
