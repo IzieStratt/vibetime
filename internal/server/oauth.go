@@ -126,10 +126,10 @@ var tokenPage = template.Must(template.New("t").Parse(`<!doctype html><html lang
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>vibetime login</title>
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:600px;margin:40px auto;padding:0 16px;background:#fbfaf7;color:#1d1b18}
 @media (prefers-color-scheme:dark){body{background:#151412;color:#ece8e1}}code{display:block;padding:12px;border:1px solid #8884;border-radius:8px;word-break:break-all}</style>
-</head><body><h1>Signed in as {{.Handle}}</h1><p>Run this on each computer you build on:</p>
+</head><body><h1>Signed in as {{.Handle}}</h1><p>On each computer you build on, run <code>vibetime init</code> and paste this, or run it yourself:</p>
 <code>vibetime login -server {{.Server}} -token {{.Token}}</code>
 <p>Keep this token private. Signing in again issues a new token and revokes this one.</p>
-<p><a href="/u/{{.Handle}}">Your public profile</a></p></body></html>`))
+<p><a href="{{.Server}}/u/{{.Handle}}">Your public profile</a></p></body></html>`))
 
 func (s *Server) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	o := s.OAuth
