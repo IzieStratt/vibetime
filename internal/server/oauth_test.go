@@ -48,7 +48,7 @@ func (e *env) withOAuth(p *httptest.Server, secret string) {
 		UserInfoURL: p.URL + "/userinfo", RedirectURL: e.ts.URL + "/auth/callback"}
 }
 
-var tokRe = regexp.MustCompile(`-token (vt_[0-9a-f]+)`)
+var tokRe = regexp.MustCompile(`-token</span> (vt_[0-9a-f]+)`)
 
 func (e *env) browserLogin() (int, string) {
 	jar, _ := cookiejar.New(nil)
@@ -142,7 +142,7 @@ func TestOAuthIdentityFlowsToUnifiedRecord(t *testing.T) {
 		case "/token":
 			json.NewEncoder(w).Encode(map[string]string{"access_token": "at"})
 		case "/userinfo":
-			json.NewEncoder(w).Encode(map[string]any{"sub": "ident!abc", "nickname": "Rowan", "email": "rowan@example.com",
+			json.NewEncoder(w).Encode(map[string]any{"sub": "ident!abc", "name": "Rowan Smith", "nickname": "Rowan", "email": "rowan@example.com",
 				"slack_id": "U0ROWAN", "verification_status": "verified", "ysws_eligible": false})
 		}
 	}))
@@ -150,8 +150,12 @@ func TestOAuthIdentityFlowsToUnifiedRecord(t *testing.T) {
 	e.withOAuth(p, "sec")
 	_, page := e.browserLogin()
 	tok := tokRe.FindStringSubmatch(page)[1]
-	if gotScope != "openid profile email slack_id verification_status" {
+	if gotScope != "openid email slack_id verification_status" {
 		t.Fatal(gotScope)
+	}
+	// real names never become the public handle, even from a provider that sends them unasked
+	if strings.Contains(strings.ToLower(page), "rowan") || !strings.Contains(page, "Signed in as user<") {
+		t.Fatal(page)
 	}
 	a := e.agent(tok)
 	a.session("cs2", "")
@@ -165,7 +169,7 @@ func TestOAuthIdentityFlowsToUnifiedRecord(t *testing.T) {
 		t.Fatalf("%s risk=%d %v", sub.Status, sub.Risk, sub.Result.Flags)
 	}
 	// private: identity never appears on the public profile or insights
-	for _, path := range []string{"/u/rowan", "/api/v1/users/rowan/insights", "/api/v1/users/rowan/stats"} {
+	for _, path := range []string{"/u/user", "/api/v1/users/user/insights", "/api/v1/users/user/stats"} {
 		if _, b := e.call("GET", path, "", nil); strings.Contains(string(b), "rowan@example.com") || strings.Contains(string(b), "U0ROWAN") {
 			t.Fatalf("%s leaks identity", path)
 		}

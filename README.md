@@ -175,7 +175,7 @@ Add your own sources in `fake-input.json` next to your config, for example:
 
 **Hack Club login:** turn on developer mode in your Hack Club Auth account, then create an app at <https://auth.hackclub.com/developer/apps>:
 - redirect URI `https://<your server>/auth/callback`
-- scopes `openid profile email slack_id verification_status` (all allowed for community apps)
+- scopes `openid email slack_id verification_status` (all allowed for community apps; no `profile`, so nobody's name is shared)
 
 Its client ID and secret go in the env vars below. Email, Slack ID and YSWS eligibility are stored privately. They never appear on profiles, only in submissions for reviewers and programs.
 
