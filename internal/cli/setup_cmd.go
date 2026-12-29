@@ -75,16 +75,16 @@ func setupCmd(args []string, stdin io.Reader, stderr io.Writer) int {
 		c, err := t.Plan(env, *remove)
 		switch {
 		case err != nil:
-			fmt.Fprintf(stderr, "  %-11s skipped: %v\n", t.Name, err)
+			fmt.Fprintf(stderr, "  %-11s %s %v\n", t.Name, paintFor(stderr, red, "skipped:"), err)
 			code = 1
 		case !c.Changed:
-			fmt.Fprintf(Stdout, "  %-11s nothing to change\n", t.Name)
+			fmt.Fprintf(Stdout, "  %-11s %s\n", t.Name, paint(dim, "nothing to change"))
 		default:
 			verb := "write"
 			if c.Delete {
 				verb = "delete"
 			}
-			fmt.Fprintf(Stdout, "  %-11s %s %s\n", t.Name, verb, c.File)
+			fmt.Fprintf(Stdout, "  %-11s %s %s\n", t.Name, paint(yellow, verb), paint(dim, c.File))
 			jobs = append(jobs, job{t, c})
 		}
 	}
@@ -97,20 +97,25 @@ func setupCmd(args []string, stdin io.Reader, stderr io.Writer) int {
 		return code
 	}
 	if !*yes {
-		fmt.Fprint(Stdout, "Only vibetime's own entries change. Go ahead? [y/N] ")
-		if a := strings.ToLower(readLine(stdin)); a != "y" && a != "yes" {
-			fmt.Fprintln(Stdout, "\nNothing changed.")
+		if !confirm("Only vibetime's own entries change. Go ahead?", stdin) {
+			fmt.Fprintln(Stdout, "\n"+paint(yellow, "Nothing changed."))
 			return 1
 		}
 	}
 	for _, j := range jobs {
 		if err := j.tool.Apply(j.change); err != nil {
-			fmt.Fprintf(stderr, "  %-11s failed: %v\n", j.tool.Name, err)
+			fmt.Fprintf(stderr, "  %-11s %s %v\n", j.tool.Name, paintFor(stderr, red, "failed:"), err)
 			code = 1
+		} else {
+			done := "set up"
+			if *remove {
+				done = "removed"
+			}
+			fmt.Fprintf(Stdout, "  %-11s %s\n", j.tool.Name, paint(green, "✓ "+done))
 		}
 	}
 	if !*remove && code == 0 {
-		fmt.Fprintln(Stdout, "Done. Restart your AI tools, then check with: vibetime doctor")
+		fmt.Fprintln(Stdout, paint(green, "Done.")+" Restart your AI tools, then check with: vibetime doctor")
 	}
 	return code
 }
@@ -125,12 +130,12 @@ func doctor(args []string, stderr io.Writer) int {
 	}
 	problems := 0
 	report := func(ok bool, format string, a ...any) {
-		mark := "ok  "
+		mark := paint(green, "ok  ")
 		if !ok {
-			mark = "FIX "
+			mark = paint(red, "FIX ")
 			problems++
 		}
-		fmt.Fprintf(Stdout, mark+format+"\n", a...)
+		fmt.Fprintf(Stdout, "%s%s\n", mark, fmt.Sprintf(format, a...))
 	}
 	c := &http.Client{Timeout: 2 * time.Second}
 	res, err := c.Get(agentURL() + "/v1/health")
