@@ -57,6 +57,7 @@ commands:
   login              -server URL (-handle NAME | -token TOKEN)
   submit             -project NAME -repo REPO -from RFC3339 [-to RFC3339] [-include-prompts]
   import-hackatime   -key KEY [-since YYYY-MM-DD]
+  import-logs        add past time from Claude Code and Codex logs (-dry-run, -since, -yes)
   exclude <folder>   never record activity inside this folder (-list, -remove <folder>)
   pause [DURATION]   stop recording for 30m, 1h, 2h or tomorrow (default 30m); resume ends it early
   resume             end a pause
@@ -106,6 +107,8 @@ func RunContext(ctx context.Context, args []string, stdin io.Reader, stderr io.W
 		return submit(args[1:], stderr)
 	case "import-hackatime":
 		return importHackatime(args[1:], stderr)
+	case "import-logs":
+		return importLogs(args[1:], stdin, stderr)
 	case "service":
 		return svc(args[1:], stderr)
 	case "init":

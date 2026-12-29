@@ -71,14 +71,19 @@ func (s *Syncer) ImportHackatime(base, key string, from, to time.Time) (int, err
 	if err != nil {
 		return 0, err
 	}
-	var res struct{ Imported int }
+	return s.ImportDays("hackatime", days)
+}
+
+// ImportDays uploads daily totals as unverified history. Sending a day again replaces it.
+func (s *Syncer) ImportDays(source string, days []server.ImportDay) (int, error) {
+	imported := 0
 	for i := 0; i < len(days); i += 5000 {
 		chunk := days[i:min(i+5000, len(days))]
 		var r struct{ Imported int }
-		if err := s.post("/api/v1/import", server.ImportRequest{Source: "hackatime", Days: chunk}, &r); err != nil {
-			return res.Imported, err
+		if err := s.post("/api/v1/import", server.ImportRequest{Source: source, Days: chunk}, &r); err != nil {
+			return imported, err
 		}
-		res.Imported += r.Imported
+		imported += r.Imported
 	}
-	return res.Imported, nil
+	return imported, nil
 }
